@@ -1,0 +1,118 @@
+/// HTTP API 路由
+/// GET /voice/health, POST /voice/asr, GET /voice/diagnose, GET /voice/tts
+use std::sync::Arc;
+
+use axum::{
+    extract::State,
+    http::StatusCode,
+    response::IntoResponse,
+    routing::{get, post},
+    Json, Router,
+};
+
+use crate::providers::ProviderFactory;
+
+#[derive(Clone)]
+struct AppState {
+    factory: Arc<ProviderFactory>,
+}
+
+pub fn voice_routes(factory: Arc<ProviderFactory>) -> Router {
+    let state = AppState { factory };
+
+    Router::new()
+        .route("/voice/health", get(health))
+        .route("/voice/asr", post(asr))
+        .route("/voice/diagnose", get(diagnose))
+        .route("/voice/tts", get(tts_info))
+        .with_state(state)
+}
+
+async fn health(State(state): State<AppState>) -> impl IntoResponse {
+    let (asr_ok, asr_lat) = state.factory.get_asr().health_check().await;
+    let (tts_ok, tts_lat) = state.factory.get_tts().health_check().await;
+    let status = if asr_ok && tts_ok { "ok" } else { "degraded" };
+
+    Json(serde_json::json!({
+        "status": status,
+        "mode": state.factory.current_mode(),
+        "providers": {
+            "asr": { "healthy": asr_ok, "latency": asr_lat },
+            "tts": { "healthy": tts_ok, "latency": tts_lat },
+        }
+    }))
+}
+
+async fn asr(
+    State(state): State<AppState>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    let audio_b64 = body["audio"].as_str().ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Missing audio data" })),
+        )
+    })?;
+
+    let audio = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, audio_b64)
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("Invalid base64: {e}") })),
+            )
+        })?;
+
+    tracing::info!("ASR request, audio size: {} bytes", audio.len());
+
+    match state.factory.get_asr().recognize(&audio, "http-api").await {
+        Ok(result) => Ok(Json(serde_json::json!({
+            "text": result.text,
+            "language": result.language,
+            "emotion": result.emotion,
+        }))),
+        Err(e) => {
+            tracing::error!("ASR error: {e}");
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e })),
+            ))
+        }
+    }
+}
+
+async fn diagnose(State(state): State<AppState>) -> impl IntoResponse {
+    let config = state.factory.config();
+    Json(serde_json::json!({
+        "healthy": true,
+        "config": {
+            "mode": state.factory.current_mode(),
+            "vllm": {
+                "baseUrl": config.vllm_base_url,
+                "asrModel": config.vllm_asr_model,
+                "ttsModel": config.vllm_tts_model,
+                "maxConcurrent": config.vllm_max_concurrent,
+            },
+            "aliyun": {
+                "apiKey": if config.dashscope_api_key.is_empty() { "" } else { "***" },
+                "ttsModel": config.aliyun_tts_model,
+            },
+            "session": {
+                "maxConcurrent": config.max_concurrent_sessions,
+                "idleTimeoutMs": config.session_idle_timeout_ms,
+            },
+        },
+        "timestamp": chrono::Utc::now().timestamp_millis(),
+    }))
+}
+
+async fn tts_info() -> impl IntoResponse {
+    Json(serde_json::json!({
+        "message": "TTS is provided via WebSocket. Connect to /audio namespace.",
+        "modes": ["CustomVoice", "VoiceDesign", "Base"],
+        "voices": {
+            "CustomVoice": ["vivian", "ryan", "aiden"],
+            "VoiceDesign": "Natural language voice description",
+            "Base": "Voice cloning with reference audio",
+        },
+    }))
+}

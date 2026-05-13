@@ -1,93 +1,105 @@
 # sime-asr-tts
 
+高性能语音服务（ASR/TTS），使用 Rust 实现，100% 兼容现有前端 `sime-web` 的 Socket.IO v4 协议。
 
-
-## Getting started
-
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
-
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
-
-## Add your files
-
-- [ ] [Create](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#create-a-file) or [upload](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#upload-a-file) files
-- [ ] [Add files using the command line](https://docs.gitlab.com/ee/gitlab-basics/add-file.html#add-a-file-using-the-command-line) or push an existing Git repository with the following command:
+## 架构
 
 ```
-cd existing_repo
-git remote add origin http://192.100.30.115:9000/si-agent/sime-asr-tts.git
-git branch -M main
-git push -uf origin main
+┌─────────────────────────────────────────────────────┐
+│                    前端 (sime-web)                     │
+│  socket.io-client ^4.8.3  /  @siact/audio-sdk        │
+└──────────────┬──────────────────────┬────────────────┘
+               │ HTTP                │ Socket.IO (/audio)
+               ▼                    ▼
+┌─────────────────────────────────────────────────────┐
+│              sime-asr-tts (Rust / Axum)              │
+│                                                      │
+│  ┌─────────────┐  ┌──────────────┐  ┌─────────────┐ │
+│  │ HTTP Routes  │  │ Socket.IO GW │  │ Session Mgr │ │
+│  │ /voice/*     │  │ /audio       │  │             │ │
+│  └──────┬──────┘  └──────┬───────┘  └──────┬──────┘ │
+│         │                │                  │        │
+│  ┌──────┴────────────────┴──────────────────┴──────┐ │
+│  │              VoiceSession (per connection)       │ │
+│  │  ┌───────────┐ ┌──────────┐ ┌───────────────┐  │ │
+│  │  │ ASR Provider│ │ TTS Provider│ │ Barge-in/VAD │  │ │
+│  │  └─────┬─────┘ └─────┬────┘ └───────┬───────┘  │ │
+│  └────────┼──────────────┼──────────────┼──────────┘ │
+│           ▼              ▼              ▼             │
+│  ┌────────────┐  ┌────────────┐                      │
+│  │  Aliyun WS  │  │  vLLM API  │   (Provider 层)     │
+│  └────────────┘  └────────────┘                      │
+└─────────────────────────────────────────────────────┘
 ```
 
-## Integrate with your tools
+## 技术栈
 
-- [ ] [Set up project integrations](http://192.100.30.115:9000/si-agent/sime-asr-tts/-/settings/integrations)
+| 组件 | Crate | 说明 |
+|------|-------|------|
+| Web 框架 | `axum` | Tokio 原生，高性能 |
+| Socket.IO | `socketioxide` | 兼容 socket.io-client v4 |
+| 异步运行时 | `tokio` | 多线程 runtime |
+| WebSocket 客户端 | `tokio-tungstenite` | 阿里云/vLLM WS 连接 |
+| 序列化 | `serde` / `serde_json` | 编译期零开销 |
+| 日志 | `tracing` / `tracing-subscriber` | 结构化日志 |
+| 配置 | `dotenvy` | .env 文件加载 |
 
-## Collaborate with your team
+## API 兼容性
 
-- [ ] [Invite team members and collaborators](https://docs.gitlab.com/ee/user/project/members/)
-- [ ] [Create a new merge request](https://docs.gitlab.com/ee/user/project/merge_requests/creating_merge_requests.html)
-- [ ] [Automatically close issues from merge requests](https://docs.gitlab.com/ee/user/project/issues/managing_issues.html#closing-issues-automatically)
-- [ ] [Enable merge request approvals](https://docs.gitlab.com/ee/user/project/merge_requests/approvals/)
-- [ ] [Set auto-merge](https://docs.gitlab.com/ee/user/project/merge_requests/merge_when_pipeline_succeeds.html)
+与原 NestJS 版本 **100% 接口兼容**，前端零改动：
 
-## Test and Deploy
+### HTTP API
 
-Use the built-in continuous integration in GitLab.
+| 路由 | 方法 | 功能 |
+|------|------|------|
+| `/voice/health` | GET | 健康检查 |
+| `/voice/asr` | POST | 批量语音识别 |
+| `/voice/diagnose` | GET | 诊断信息 |
+| `/voice/tts` | GET | TTS 信息 |
 
-- [ ] [Get started with GitLab CI/CD](https://docs.gitlab.com/ee/ci/quick_start/index.html)
-- [ ] [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/ee/user/application_security/sast/)
-- [ ] [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/ee/topics/autodevops/requirements.html)
-- [ ] [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/ee/user/clusters/agent/)
-- [ ] [Set up protected environments](https://docs.gitlab.com/ee/ci/environments/protected_environments.html)
+### Socket.IO 事件（`/audio` 命名空间）
 
-***
+**客户端 → 服务端：** `session.start`, `session.end`, `asr-start`, `asr-audio`, `asr-end`,
+`synthesize`, `stop-synthesis`, `tts-text-chunk`, `tts-text-end`, `tts-speak-text`,
+`full-duplex.enable`, `session.metrics`
 
-# Editing this README
+**服务端 → 客户端：** `session.started`, `session.ended`, `transcription`, `audio_chunk`,
+`audio_start`, `audio_done`, `turn_state`, `barge_in_detected`, `audio_stopped`,
+`llm_stream`, `asr-ready`, `asr-auto-ended`, `asr-closed`, `error`
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
+## 环境变量
 
-## Suggestions for a good README
+```bash
+# 运行模式：vllm | aliyun
+VOICE_MODE=vllm
 
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
+# 服务端口
+PORT=9999
 
-## Name
-Choose a self-explaining name for your project.
+# vLLM 配置
+VLLM_BASE_URL=http://localhost:8000
+VLLM_ASR_MODEL=Qwen/Qwen3-ASR-1.7B
+VLLM_TTS_MODEL=Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice
+VLLM_MAX_CONCURRENT=50
 
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
+# 阿里云配置
+DASHSCOPE_API_KEY=your-api-key
+ALIYUN_TTS_MODEL=qwen3-tts-instruct-flash-realtime
 
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
+# Session 配置
+MAX_CONCURRENT_SESSIONS=50
+SESSION_IDLE_TIMEOUT_MS=30000
 
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
+# Audio 配置
+ASR_SAMPLE_RATE=16000
+TTS_SAMPLE_RATE=24000
 
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
+# CORS
+ALLOWED_ORIGINS=http://localhost:3000
+```
 
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
+## 运行
 
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
-
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
-
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
-
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
-
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
-
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
-
-## License
-For open source projects, say how it is licensed.
-
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+```bash
+cargo run
+```

@@ -1,0 +1,570 @@
+/// VoiceSession: 管理单个客户端的语音交互状态
+///
+/// 全双工增强：ASR + TTS 并行、Barge-in 打断、话轮管理、延迟监控
+use std::sync::{Arc, LazyLock};
+
+use super::barge_in::BargeInDetector;
+use super::turn_taking::TurnTakingManager;
+use super::types::*;
+use crate::providers::{AsrProvider, AsrSessionConfig, TtsProvider, TtsSessionConfig};
+
+/// 自动静默检测阈值：连续 N 次相同 interim 文本则触发 auto-endpoint
+const SILENCE_STABLE_THRESHOLD: u32 = 3;
+
+static RE_TABLE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"\|[^\n]*\|").expect("valid table regex"));
+static RE_HEADING: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"#{1,6}\s+").expect("valid heading regex"));
+static RE_BOLD: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"\*\*(.*?)\*\*").expect("valid bold regex"));
+static RE_ITALIC: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"\*(.*?)\*").expect("valid italic regex"));
+static RE_CODE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"`([^`]*)`").expect("valid inline code regex"));
+static RE_LINK: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"\[([^\]]+)\]\([^)]+\)").expect("valid link regex"));
+static RE_LIST: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"(?m)^[-*+]\s+").expect("valid list regex"));
+static RE_QUOTE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"(?m)^>\s+").expect("valid quote regex"));
+static RE_DECIMAL: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"(\d)\.(\d)").expect("valid decimal regex"));
+static RE_SPACE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"\s+").expect("valid whitespace regex"));
+
+// ── 回调类型 ─────────────────────────────────────────────────
+type TranscriptionCb = Box<dyn Fn(&str, &str, Option<&str>, bool) + Send + Sync>;
+type TurnStateCb = Box<dyn Fn(&str, &TurnState) + Send + Sync>;
+type BargeInCb = Box<dyn Fn(&str, u64) + Send + Sync>;
+type AudioStartCb = Box<dyn Fn(&str, u32) + Send + Sync>;
+type LlmStreamCb = Box<dyn Fn(&str, &str, bool) + Send + Sync>;
+type AutoAsrEndCb = Box<dyn Fn(&str) + Send + Sync>;
+type BargeActionCb = Box<dyn Fn() + Send + Sync>;
+
+pub struct VoiceSession {
+    pub session_id: String,
+    pub user_id: String,
+    pub voice: String,
+    pub instructions: Option<String>,
+    pub language: String,
+    pub status: SessionStatus,
+    pub created_at: std::time::Instant,
+    last_activity: std::time::Instant,
+
+    // Provider（ASR + TTS 专属此 session）
+    asr_provider: Arc<dyn AsrProvider>,
+    tts_provider: Arc<dyn TtsProvider>,
+
+    // 全双工组件
+    turn_manager: TurnTakingManager,
+    barge_in: BargeInDetector,
+    latency: LatencyMetrics,
+    is_full_duplex: bool,
+
+    // ASR 状态追踪
+    is_asr_active: bool,
+    asr_audio_buffer: Vec<u8>,
+    /// 用于流式 ASR：是否已经调用过 asr.start_session
+    asr_session_started: bool,
+
+    // ASR 自动静默检测
+    last_interim_text: String,
+    stable_interim_count: u32,
+    asr_end_at: Option<std::time::Instant>,
+    ai_speech_start_at: Option<std::time::Instant>,
+
+    // TTS 文本缓冲（服务端句子分割）
+    tts_buffer: String,
+    tts_send_index: u32,
+
+    // ── 事件回调（SessionManager 创建时注册）──
+    on_transcription: Vec<TranscriptionCb>,
+    on_turn_state_change: Vec<TurnStateCb>,
+    on_barge_in_detected: Vec<BargeInCb>,
+    on_audio_start: Vec<AudioStartCb>,
+    on_llm_stream: Vec<LlmStreamCb>,
+    on_auto_asr_end: Vec<AutoAsrEndCb>,
+    on_barge_action: Option<BargeActionCb>,
+}
+
+impl VoiceSession {
+    pub async fn new(
+        session_id: String,
+        options: StartSessionOptions,
+        asr_provider: Arc<dyn AsrProvider>,
+        tts_provider: Arc<dyn TtsProvider>,
+        asr_sample_rate: u32,
+        tts_sample_rate: u32,
+    ) -> Self {
+        let voice = options.voice.clone();
+        let instructions = options.instructions.clone();
+
+        // 配置 ASR provider
+        asr_provider
+            .configure(&AsrSessionConfig {
+                language: options.language.clone(),
+                sample_rate: asr_sample_rate,
+            })
+            .await;
+
+        // 配置 TTS provider（传递完整会话参数）
+        tts_provider
+            .configure(&TtsSessionConfig {
+                voice: voice.clone(),
+                instructions: instructions.clone(),
+                task_type: options.task_type.clone(),
+                language: options.language.clone(),
+                ref_audio: options.ref_audio.clone(),
+                ref_text: options.ref_text.clone(),
+                sample_rate: tts_sample_rate,
+            })
+            .await;
+
+        let sid = session_id.clone();
+        let mut session = Self {
+            session_id: sid.clone(),
+            user_id: options.user_id,
+            voice,
+            instructions,
+            language: options.language,
+            status: IDLE,
+            created_at: std::time::Instant::now(),
+            last_activity: std::time::Instant::now(),
+            asr_provider,
+            tts_provider,
+            turn_manager: TurnTakingManager::new(),
+            barge_in: BargeInDetector::new(None),
+            latency: LatencyMetrics::default(),
+            is_full_duplex: false,
+            is_asr_active: false,
+            asr_audio_buffer: Vec::new(),
+            asr_session_started: false,
+            last_interim_text: String::new(),
+            stable_interim_count: 0,
+            asr_end_at: None,
+            ai_speech_start_at: None,
+            tts_buffer: String::new(),
+            tts_send_index: 0,
+            on_transcription: Vec::new(),
+            on_turn_state_change: Vec::new(),
+            on_barge_in_detected: Vec::new(),
+            on_audio_start: Vec::new(),
+            on_llm_stream: Vec::new(),
+            on_auto_asr_end: Vec::new(),
+            on_barge_action: None,
+        };
+
+        session.setup_turn_taking_callbacks();
+        session.setup_barge_in_callbacks();
+        session
+    }
+
+    pub fn enable_full_duplex(&mut self) {
+        self.is_full_duplex = true;
+        tracing::info!("[{}] Full-duplex mode enabled", self.session_id);
+    }
+
+    pub fn touch(&mut self) {
+        self.last_activity = std::time::Instant::now();
+    }
+
+    pub fn get_latency(&self) -> &LatencyMetrics {
+        &self.latency
+    }
+
+    pub fn get_turn_state(&self) -> TurnState {
+        self.turn_manager.get_state()
+    }
+
+    pub fn get_turn_metrics(&self) -> TurnTakingMetrics {
+        self.turn_manager.get_metrics()
+    }
+
+    // ── 回调注册 ──────────────────────────────────────────────
+
+    pub fn on_transcription(&mut self, cb: TranscriptionCb) {
+        self.on_transcription.push(cb);
+    }
+
+    pub fn on_turn_state_change(&mut self, cb: TurnStateCb) {
+        self.on_turn_state_change.push(cb);
+    }
+
+    pub fn on_barge_in_detected(&mut self, cb: BargeInCb) {
+        self.on_barge_in_detected.push(cb);
+    }
+
+    pub fn on_audio_start(&mut self, cb: AudioStartCb) {
+        self.on_audio_start.push(cb);
+    }
+
+    pub fn on_llm_stream(&mut self, cb: LlmStreamCb) {
+        self.on_llm_stream.push(cb);
+    }
+
+    pub fn on_auto_asr_end(&mut self, cb: AutoAsrEndCb) {
+        self.on_auto_asr_end.push(cb);
+    }
+
+    pub fn on_barge_action(&mut self, cb: BargeActionCb) {
+        self.on_barge_action = Some(cb);
+    }
+
+    // ── 内部回调连接 ──────────────────────────────────────────
+
+    fn setup_turn_taking_callbacks(&mut self) {
+        let sid = self.session_id.clone();
+
+        // turn_manager 状态变化 → 通知所有 on_turn_state_change
+        self.turn_manager
+            .on_state_change(Box::new(move |state: TurnState| {
+                tracing::debug!("[{sid}] Turn state: {}", state.status);
+                // 实际 emit 由 SessionManager 注册的回调处理
+            }));
+    }
+
+    fn setup_barge_in_callbacks(&mut self) {
+        let sid = self.session_id.clone();
+
+        // barge_in 触发 → stop_synthesis + handle_barge_in + 通知回调
+        self.barge_in.on_barge_in(Box::new(move || {
+            tracing::info!("[{sid}] Barge-in triggered!");
+            // 实际处理在 SessionManager 注册的回调中
+        }));
+    }
+
+    /// 由 SessionManager 在注册回调后调用，将内部 turn_manager / barge_in
+    /// 事件桥接到已注册的外部回调
+    pub fn wire_full_duplex_callbacks(&mut self) {
+        // ── turn_manager → on_turn_state_change ──
+        let turn_cbs: Vec<_> = self.on_turn_state_change.drain(..).collect();
+        let sid = self.session_id.clone();
+        self.turn_manager
+            .on_state_change(Box::new(move |state: TurnState| {
+                for cb in &turn_cbs {
+                    cb(&sid, &state);
+                }
+            }));
+
+        // ── barge_in → on_barge_in_detected ──
+        let barge_cbs: Vec<_> = self.on_barge_in_detected.drain(..).collect();
+        let sid2 = self.session_id.clone();
+        self.barge_in.on_barge_in(Box::new(move || {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
+            for cb in &barge_cbs {
+                cb(&sid2, now);
+            }
+        }));
+    }
+
+    // ── ASR ──────────────────────────────────────────────────────
+
+    pub fn start_asr(&mut self) {
+        self.is_asr_active = true;
+        self.asr_session_started = false;
+        self.status = LISTENING;
+        self.asr_audio_buffer.clear();
+        self.last_interim_text.clear();
+        self.stable_interim_count = 0;
+        self.asr_end_at = None;
+
+        if self.is_full_duplex {
+            self.turn_manager.on_user_speech_start();
+        }
+        self.touch();
+    }
+
+    /// 将音频追加到缓冲，并转发到 ASR provider（流式模式）
+    pub fn append_audio(&mut self, audio: &[u8]) {
+        if self.is_full_duplex && self.barge_in.process_audio(audio) {
+            if let Some(cb) = &self.on_barge_action {
+                cb();
+            }
+        }
+        if !self.is_asr_active {
+            self.touch();
+            return;
+        }
+        self.asr_audio_buffer.extend_from_slice(audio);
+        self.touch();
+    }
+
+    pub fn end_asr(&mut self) {
+        self.is_asr_active = false;
+        self.asr_session_started = false;
+        self.status = PROCESSING;
+        self.asr_end_at = Some(std::time::Instant::now());
+        self.touch();
+    }
+
+    /// 取出 ASR 缓冲的音频数据（用于发送到 ASR provider）
+    pub fn take_asr_audio(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.asr_audio_buffer)
+    }
+
+    /// 获取 ASR provider 的 Arc 克隆（可在 VoiceSession lock 外独立使用）
+    pub fn asr_provider(&self) -> Arc<dyn AsrProvider> {
+        self.asr_provider.clone()
+    }
+
+    pub fn tts_provider(&self) -> &dyn TtsProvider {
+        self.tts_provider.as_ref()
+    }
+
+    pub fn tts_provider_arc(&self) -> Arc<dyn TtsProvider> {
+        self.tts_provider.clone()
+    }
+
+    /// 标记 ASR session 已启动（流式模式）
+    pub fn set_asr_session_started(&mut self) {
+        self.asr_session_started = true;
+    }
+
+    /// ASR session 是否已启动
+    pub fn is_asr_session_started(&self) -> bool {
+        self.asr_session_started
+    }
+
+    pub fn set_asr_result(&mut self, text: &str) {
+        if let Some(end_at) = self.asr_end_at {
+            self.latency.asr_latency_ms = end_at.elapsed().as_millis() as u64;
+        }
+        if self.is_full_duplex {
+            self.turn_manager.on_user_speech_end(text);
+        }
+        self.status = IDLE;
+    }
+
+    pub fn handle_barge_in(&mut self) {
+        self.tts_provider.stop();
+        self.tts_buffer.clear();
+        self.tts_send_index = 0;
+        self.status = LISTENING;
+        self.turn_manager.handle_barge_in();
+        self.barge_in.deactivate();
+    }
+
+    pub fn on_tts_audio_chunk(&mut self) {
+        if self.latency.tts_first_chunk_latency_ms == 0 {
+            if let Some(start_at) = self.ai_speech_start_at {
+                self.latency.tts_first_chunk_latency_ms = start_at.elapsed().as_millis() as u64;
+            }
+        }
+        self.touch();
+    }
+
+    pub fn on_tts_session_done(&mut self) {
+        if self.is_full_duplex {
+            self.turn_manager.on_ai_speech_end();
+            self.barge_in.deactivate();
+        }
+        self.ai_speech_start_at = None;
+        self.status = IDLE;
+        self.touch();
+    }
+
+    /// 处理 ASR interim 结果：稳定性检测 + transcription 回调
+    pub fn handle_asr_interim(&mut self, text: &str) {
+        // 通知 transcription 回调（interim）
+        for cb in &self.on_transcription {
+            cb(&self.session_id, text, Some("zh"), false);
+        }
+
+        // 自动静默检测
+        if text == self.last_interim_text {
+            self.stable_interim_count += 1;
+            if self.stable_interim_count >= SILENCE_STABLE_THRESHOLD {
+                tracing::info!(
+                    "[{}] Auto-endpoint detected ({} consecutive stable interims)",
+                    self.session_id,
+                    self.stable_interim_count
+                );
+                for cb in &self.on_auto_asr_end {
+                    cb(&self.session_id);
+                }
+                self.stable_interim_count = 0;
+            }
+        } else {
+            self.stable_interim_count = 0;
+            self.last_interim_text = text.to_string();
+        }
+    }
+
+    // ── TTS ──────────────────────────────────────────────────────
+
+    /// 接收流式文本，按句子边界切分，触发 TTS 合成
+    pub fn feed_text_chunk(&mut self, text: &str) {
+        self.tts_buffer.push_str(text);
+        self.try_flush_sentence();
+        // llm_stream 回调（非完成）
+        if self.is_full_duplex {
+            for cb in &self.on_llm_stream {
+                cb(&self.session_id, text, false);
+            }
+        }
+        self.touch();
+    }
+
+    /// 流结束，冲刷剩余文本
+    pub fn flush_text(&mut self) {
+        let remaining = self.tts_buffer.trim().to_string();
+        self.tts_buffer.clear();
+        if !remaining.is_empty() {
+            self.synthesize(&remaining, self.tts_send_index);
+            self.tts_send_index += 1;
+        }
+        // llm_stream 完成回调
+        if self.is_full_duplex {
+            for cb in &self.on_llm_stream {
+                cb(&self.session_id, "", true);
+            }
+        }
+    }
+
+    fn try_flush_sentence(&mut self) {
+        let buf = self.tts_buffer.clone();
+        if buf.is_empty() {
+            return;
+        }
+
+        let is_first = self.tts_send_index == 0;
+        let min_length = if is_first { 15 } else { 30 };
+        let force_length = if is_first { 80 } else { 200 };
+
+        // 匹配硬句子边界
+        if let Some(idx) = find_sentence_boundary(&buf) {
+            let sentence = buf[..idx].trim().to_string();
+            if sentence.len() >= min_length {
+                self.tts_buffer = buf[idx..].to_string();
+                self.synthesize(&sentence, self.tts_send_index);
+                self.tts_send_index += 1;
+                self.try_flush_sentence();
+                return;
+            }
+        }
+
+        // 强制长度切割
+        if buf.len() >= force_length {
+            if let Some(idx) = find_sentence_boundary(&buf) {
+                let sentence = buf[..idx].trim().to_string();
+                if sentence.len() >= std::cmp::min(min_length, 10) {
+                    self.tts_buffer = buf[idx..].to_string();
+                    self.synthesize(&sentence, self.tts_send_index);
+                    self.tts_send_index += 1;
+                    return;
+                }
+            }
+            self.synthesize(&buf, self.tts_send_index);
+            self.tts_send_index += 1;
+            self.tts_buffer.clear();
+        }
+    }
+
+    pub fn synthesize(&mut self, text: &str, sentence_id: u32) {
+        let clean = sanitize_text_for_tts(text);
+        if clean.is_empty() {
+            return;
+        }
+        self.status = SPEAKING;
+
+        // audio_start 回调
+        for cb in &self.on_audio_start {
+            cb(&self.session_id, sentence_id);
+        }
+
+        if self.is_full_duplex {
+            self.ai_speech_start_at = Some(std::time::Instant::now());
+            if let Some(end_at) = self.asr_end_at {
+                self.latency.total_response_latency_ms = end_at.elapsed().as_millis() as u64;
+            }
+            self.turn_manager.on_ai_speech_start();
+            self.barge_in.activate();
+        }
+        self.tts_provider.start_sentence(sentence_id, &clean);
+        self.tts_provider.end_sentence();
+        self.touch();
+    }
+
+    pub fn stop_synthesis(&mut self) {
+        self.tts_provider.stop();
+        self.tts_buffer.clear();
+        self.tts_send_index = 0;
+        self.status = IDLE;
+        if self.is_full_duplex {
+            self.barge_in.deactivate();
+        }
+    }
+
+    pub fn speak_full_text(&mut self, text: &str) {
+        self.stop_synthesis();
+        self.feed_text_chunk(text);
+        self.flush_text();
+    }
+
+    pub fn is_idle_for(&self, timeout_ms: u64) -> bool {
+        self.last_activity.elapsed().as_millis() as u64 >= timeout_ms
+    }
+
+    pub async fn destroy(&self) {
+        self.asr_provider.cancel_session().await;
+        self.asr_provider.destroy().await;
+        self.tts_provider.destroy().await;
+        tracing::info!("[{}] Session destroyed", self.session_id);
+    }
+}
+
+/// 查找句子边界（。！？!?\n）
+fn find_sentence_boundary(text: &str) -> Option<usize> {
+    for (i, ch) in text.char_indices() {
+        if matches!(ch, '。' | '！' | '？' | '!' | '?' | '\n') {
+            return Some(i + ch.len_utf8());
+        }
+    }
+    None
+}
+
+/// 清洗文本用于 TTS 合成
+pub fn sanitize_text_for_tts(text: &str) -> String {
+    let mut s = text.to_string();
+
+    // 移除围栏代码块
+    while let Some(start) = s.find("```") {
+        if let Some(end) = s[start + 3..].find("```") {
+            let end = start + 3 + end + 3;
+            s.replace_range(start..end, "");
+        } else {
+            s.replace_range(start.., "");
+            break;
+        }
+    }
+
+    s = RE_TABLE.replace_all(&s, "").to_string();
+
+    s = RE_HEADING.replace_all(&s, "").to_string();
+
+    s = RE_BOLD.replace_all(&s, "$1").to_string();
+    s = RE_ITALIC.replace_all(&s, "$1").to_string();
+
+    s = RE_CODE.replace_all(&s, "$1").to_string();
+
+    s = RE_LINK.replace_all(&s, "$1").to_string();
+
+    s = RE_LIST.replace_all(&s, "").to_string();
+
+    s = RE_QUOTE.replace_all(&s, "").to_string();
+
+    s = RE_DECIMAL.replace_all(&s, "${1}点${2}").to_string();
+
+    s = s.replace("\r\n", "\n");
+    while s.contains("\n\n") {
+        s = s.replace("\n\n", "。");
+    }
+    s = s.replace('\n', "，");
+
+    s = RE_SPACE.replace_all(&s, " ").trim().to_string();
+
+    s
+}
