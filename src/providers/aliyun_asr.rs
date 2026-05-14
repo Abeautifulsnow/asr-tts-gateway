@@ -16,7 +16,9 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::config::AppConfig;
-use crate::providers::{AsrProvider, AsrResult, AsrSessionConfig};
+use crate::providers::{
+    AsrProvider, AsrResult, AsrSessionConfig, ProviderError, ProviderResult, ProviderState,
+};
 use crate::task::spawn_logged;
 
 type WsStream =
@@ -25,15 +27,18 @@ type WsSink = futures_util::stream::SplitSink<WsStream, Message>;
 type WsRead = futures_util::stream::SplitStream<WsStream>;
 
 type InterimCallback = Arc<Mutex<Option<Box<dyn Fn(String) + Send + Sync>>>>;
-type ErrorCallback = Arc<Mutex<Option<Box<dyn Fn(String) + Send + Sync>>>>;
+type ErrorCallback = Arc<Mutex<Option<Box<dyn Fn(ProviderError) + Send + Sync>>>>;
+type ClosedCallback = Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>;
 
 struct Inner {
     ws_write: Option<WsSink>,
     is_ready: bool,
     interim_callback: InterimCallback,
     error_callback: ErrorCallback,
+    closed_callback: ClosedCallback,
     // 后台读取 task 存储 final 结果
     final_result: Arc<Mutex<Option<AsrResult>>>,
+    terminal_error: Arc<Mutex<Option<ProviderError>>>,
     final_notify: Arc<Notify>,
     // 停止信号
     stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
@@ -52,7 +57,7 @@ impl AliyunAsrProvider {
     pub fn new(config: &AppConfig) -> Self {
         Self {
             api_key: config.dashscope_api_key.clone(),
-            model: "qwen3-asr-flash-realtime".to_string(),
+            model: config.aliyun_asr_model.clone(),
             base_url: config.aliyun_asr_url.clone(),
             language: Mutex::new("zh".to_string()),
             sample_rate: Mutex::new(16000),
@@ -61,14 +66,16 @@ impl AliyunAsrProvider {
                 is_ready: false,
                 interim_callback: Arc::new(Mutex::new(None)),
                 error_callback: Arc::new(Mutex::new(None)),
+                closed_callback: Arc::new(Mutex::new(None)),
                 final_result: Arc::new(Mutex::new(None)),
+                terminal_error: Arc::new(Mutex::new(None)),
                 final_notify: Arc::new(Notify::new()),
                 stop_tx: None,
             }),
         }
     }
 
-    async fn connect(&self) -> Result<(), String> {
+    async fn connect(&self) -> ProviderResult<()> {
         {
             let inner = self.inner.lock().await;
             if inner.is_ready && inner.ws_write.is_some() {
@@ -81,7 +88,7 @@ impl AliyunAsrProvider {
 
         let mut request = url
             .into_client_request()
-            .map_err(|e| format!("ASR request build failed: {e}"))?;
+            .map_err(|e| ProviderError::config(format!("ASR request build failed: {e}")))?;
         request.headers_mut().insert(
             "Authorization",
             format!("Bearer {api_key}").parse().unwrap(),
@@ -92,7 +99,7 @@ impl AliyunAsrProvider {
 
         let (ws, _) = connect_async(request)
             .await
-            .map_err(|e| format!("ASR connect failed: {e}"))?;
+            .map_err(|e| ProviderError::connect(format!("ASR connect failed: {e}")))?;
 
         // 拆分读写两端
         let (ws_write, ws_read) = ws.split();
@@ -105,6 +112,10 @@ impl AliyunAsrProvider {
         {
             let mut final_result = inner.final_result.lock().await;
             *final_result = None;
+        }
+        {
+            let mut terminal_error = inner.terminal_error.lock().await;
+            *terminal_error = None;
         }
 
         // 发送 session config
@@ -124,23 +135,27 @@ impl AliyunAsrProvider {
         if let Some(ws) = inner.ws_write.as_mut() {
             ws.send(Message::Text(config.to_string().into()))
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| ProviderError::send(e.to_string()))?;
         }
 
         // 启动后台读取 task
         let final_result = inner.final_result.clone();
+        let terminal_error = inner.terminal_error.clone();
         let final_notify = inner.final_notify.clone();
         let interim_cb = inner.interim_callback.clone();
         let error_cb = inner.error_callback.clone();
+        let closed_cb = inner.closed_callback.clone();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         inner.stop_tx = Some(stop_tx);
 
         Self::spawn_reader_task(
             ws_read,
             final_result,
+            terminal_error,
             final_notify,
             interim_cb,
             error_cb,
+            closed_cb,
             stop_rx,
         );
 
@@ -152,9 +167,11 @@ impl AliyunAsrProvider {
     fn spawn_reader_task(
         mut ws_read: WsRead,
         final_result: Arc<Mutex<Option<AsrResult>>>,
+        terminal_error: Arc<Mutex<Option<ProviderError>>>,
         final_notify: Arc<Notify>,
         interim_cb: InterimCallback,
         error_cb: ErrorCallback,
+        closed_cb: ClosedCallback,
         mut stop_rx: tokio::sync::oneshot::Receiver<()>,
     ) {
         spawn_logged("aliyun_asr_reader", async move {
@@ -206,14 +223,21 @@ impl AliyunAsrProvider {
                                 final_notify.notify_one();
                                 break;
                             }
+                            "session.finished" => {
+                                // 按协议：无语音时可能仅返回 session.finished，不会有 completed。
+                                final_notify.notify_one();
+                                break;
+                            }
                             "error" => {
                                 let msg = event["error"]["message"]
                                     .as_str()
                                     .unwrap_or("Unknown ASR error");
                                 tracing::error!("ASR error: {msg}");
+                                let mut te = terminal_error.lock().await;
+                                *te = Some(ProviderError::external(msg.to_string()));
                                 let cb_guard = error_cb.lock().await;
                                 if let Some(cb) = cb_guard.as_ref() {
-                                    cb(msg.to_string());
+                                    cb(ProviderError::external(msg.to_string()));
                                 }
                                 final_notify.notify_one();
                                 break;
@@ -223,21 +247,35 @@ impl AliyunAsrProvider {
                     }
                     Some(Ok(Message::Close(_))) => {
                         tracing::debug!("ASR WebSocket closed by server");
+                        let mut te = terminal_error.lock().await;
+                        if te.is_none() {
+                            *te = Some(ProviderError::receive("ASR WebSocket closed by server"));
+                        }
                         final_notify.notify_one();
                         break;
                     }
                     Some(Err(e)) => {
                         tracing::error!("ASR WebSocket error: {e}");
+                        let mut te = terminal_error.lock().await;
+                        *te = Some(ProviderError::receive(format!("ASR WebSocket error: {e}")));
                         final_notify.notify_one();
                         break;
                     }
                     None => {
                         tracing::debug!("ASR WebSocket stream ended");
+                        let mut te = terminal_error.lock().await;
+                        if te.is_none() {
+                            *te = Some(ProviderError::receive("ASR WebSocket stream ended"));
+                        }
                         final_notify.notify_one();
                         break;
                     }
                     _ => {}
                 }
+            }
+            let cb_guard = closed_cb.lock().await;
+            if let Some(cb) = cb_guard.as_ref() {
+                cb();
             }
         });
     }
@@ -245,12 +283,12 @@ impl AliyunAsrProvider {
 
 #[async_trait]
 impl AsrProvider for AliyunAsrProvider {
-    async fn init(&self) -> Result<(), String> {
+    async fn init(&self) -> ProviderResult<()> {
         tracing::info!("AliyunAsrProvider initialized");
         Ok(())
     }
 
-    async fn configure(&self, config: &AsrSessionConfig) {
+    async fn configure(&self, config: &AsrSessionConfig) -> ProviderResult<()> {
         let mut lang = self.language.lock().await;
         *lang = if config.language.is_empty() || config.language == "Auto" {
             "zh".to_string()
@@ -263,27 +301,26 @@ impl AsrProvider for AliyunAsrProvider {
         if config.sample_rate > 0 {
             *sr = config.sample_rate;
         }
+        Ok(())
     }
 
-    async fn preconnect(&self) {
-        if let Err(e) = self.connect().await {
-            tracing::warn!("ASR preconnect failed: {e}");
-        }
+    async fn preconnect(&self) -> ProviderResult<()> {
+        self.connect().await
     }
 
-    async fn recognize(&self, audio: &[u8], session_id: &str) -> Result<AsrResult, String> {
+    async fn recognize(&self, audio: &[u8], session_id: &str) -> ProviderResult<AsrResult> {
         self.start_session(session_id).await?;
         self.send_audio(Bytes::copy_from_slice(audio)).await?;
         self.end_session().await
     }
 
-    async fn start_session(&self, session_id: &str) -> Result<(), String> {
+    async fn start_session(&self, session_id: &str) -> ProviderResult<()> {
         self.connect().await?;
         tracing::debug!("[{session_id}] ASR streaming session started");
         Ok(())
     }
 
-    async fn send_audio(&self, audio: Bytes) -> Result<(), String> {
+    async fn send_audio(&self, audio: Bytes) -> ProviderResult<()> {
         let mut inner = self.inner.lock().await;
         if let Some(ws) = inner.ws_write.as_mut() {
             let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &audio);
@@ -293,12 +330,16 @@ impl AsrProvider for AliyunAsrProvider {
             });
             ws.send(Message::Text(msg.to_string().into()))
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| ProviderError::send(e.to_string()))?;
+            Ok(())
+        } else {
+            Err(ProviderError::invalid_state(
+                "Cannot send ASR audio before connection is ready",
+            ))
         }
-        Ok(())
     }
 
-    async fn end_session(&self) -> Result<AsrResult, String> {
+    async fn end_session(&self) -> ProviderResult<AsrResult> {
         // 发送 session.finish
         {
             let mut inner = self.inner.lock().await;
@@ -306,47 +347,83 @@ impl AsrProvider for AliyunAsrProvider {
                 let msg = serde_json::json!({ "type": "session.finish" });
                 ws.send(Message::Text(msg.to_string().into()))
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| ProviderError::send(e.to_string()))?;
             }
         }
 
         // 等待后台 task 写入 final 结果
-        let (final_result, final_notify) = {
+        let (final_result, terminal_error, final_notify) = {
             let inner = self.inner.lock().await;
-            (inner.final_result.clone(), inner.final_notify.clone())
+            (
+                inner.final_result.clone(),
+                inner.terminal_error.clone(),
+                inner.final_notify.clone(),
+            )
         };
 
-        let timeout = tokio::time::Duration::from_secs(10);
-        let _ = tokio::time::timeout(timeout, final_notify.notified()).await;
+        let timeout = tokio::time::Duration::from_secs(15);
+        let wait = tokio::time::timeout(timeout, final_notify.notified()).await;
 
         let result = final_result.lock().await.take();
-        match result {
-            Some(r) => Ok(r),
-            None => Err("ASR timeout: no final result received".to_string()),
+        let err = terminal_error.lock().await.take();
+        let mut inner = self.inner.lock().await;
+        inner.ws_write = None;
+        inner.is_ready = false;
+        match (wait, result, err) {
+            (_, Some(r), _) => Ok(r),
+            (_, None, Some(e)) => Err(e),
+            (Err(_), None, None) => Err(ProviderError::timeout(
+                "ASR timeout: no final result received",
+            )),
+            (Ok(_), None, None) => Ok(AsrResult {
+                text: String::new(),
+                language: Some("zh".to_string()),
+                emotion: None,
+            }),
         }
     }
 
-    async fn cancel_session(&self) {
+    async fn cancel_session(&self) -> ProviderResult<()> {
         let mut inner = self.inner.lock().await;
-        inner.stop_tx.take();
+        if let Some(stop_tx) = inner.stop_tx.take() {
+            let _ = stop_tx.send(());
+        }
+        inner.ws_write = None;
+        inner.is_ready = false;
+        Ok(())
     }
 
-    async fn on_interim(&self, callback: Box<dyn Fn(String) + Send + Sync>) {
+    async fn on_interim(&self, callback: Box<dyn Fn(String) + Send + Sync>) -> ProviderResult<()> {
         let cb = {
             let inner = self.inner.lock().await;
             inner.interim_callback.clone()
         };
         let mut guard = cb.lock().await;
         *guard = Some(callback);
+        Ok(())
     }
 
-    async fn on_error(&self, callback: Box<dyn Fn(String) + Send + Sync>) {
+    async fn on_error(
+        &self,
+        callback: Box<dyn Fn(ProviderError) + Send + Sync>,
+    ) -> ProviderResult<()> {
         let cb = {
             let inner = self.inner.lock().await;
             inner.error_callback.clone()
         };
         let mut guard = cb.lock().await;
         *guard = Some(callback);
+        Ok(())
+    }
+
+    async fn on_closed(&self, callback: Box<dyn Fn() + Send + Sync>) -> ProviderResult<()> {
+        let cb = {
+            let inner = self.inner.lock().await;
+            inner.closed_callback.clone()
+        };
+        let mut guard = cb.lock().await;
+        *guard = Some(callback);
+        Ok(())
     }
 
     async fn health_check(&self) -> (bool, Option<u64>) {
@@ -375,11 +452,23 @@ impl AsrProvider for AliyunAsrProvider {
         (ok, Some(start.elapsed().as_millis() as u64))
     }
 
-    async fn destroy(&self) {
+    async fn state(&self) -> ProviderState {
+        let inner = self.inner.lock().await;
+        if inner.is_ready && inner.ws_write.is_some() {
+            ProviderState::Ready
+        } else {
+            ProviderState::Idle
+        }
+    }
+
+    async fn destroy(&self) -> ProviderResult<()> {
         let mut inner = self.inner.lock().await;
         inner.ws_write = None;
         inner.is_ready = false;
-        inner.stop_tx.take();
+        if let Some(stop_tx) = inner.stop_tx.take() {
+            let _ = stop_tx.send(());
+        }
         tracing::info!("AliyunAsrProvider destroyed");
+        Ok(())
     }
 }

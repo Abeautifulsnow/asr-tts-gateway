@@ -1,4 +1,12 @@
 //! Barge-in Detector: AI 说话时检测用户语音活动，触发打断
+//!
+//! 检测逻辑：
+//! 1. 计算 PCM 16-bit 音频帧的 RMS 能量
+//! 2. 能量超过 silence_threshold 时开始累积 speech_start_time
+//! 3. 连续语音持续 >= min_speech_duration_ms 后才触发打断
+//! 4. 能量回落到阈值以下时重置计时，防止短暂噪声误触发
+use std::time::Instant;
+
 pub struct BargeInConfig {
     pub enabled: bool,
     pub silence_threshold: f32,
@@ -21,6 +29,7 @@ pub struct BargeInDetector {
     config: BargeInConfig,
     is_active: bool,
     last_barge_in_time: u64,
+    speech_start_time: Option<Instant>,
     on_barge_in: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
@@ -30,6 +39,7 @@ impl BargeInDetector {
             config: config.unwrap_or_default(),
             is_active: false,
             last_barge_in_time: 0,
+            speech_start_time: None,
             on_barge_in: None,
         }
     }
@@ -41,8 +51,19 @@ impl BargeInDetector {
 
         let energy = self.calculate_energy(audio);
         if energy > self.config.silence_threshold {
-            return self.handle_speech_detected();
+            let now = Instant::now();
+            if self.speech_start_time.is_none() {
+                self.speech_start_time = Some(now);
+                return false;
+            }
+            let elapsed_ms = self.speech_start_time.unwrap().elapsed().as_millis() as u64;
+            if elapsed_ms >= self.config.min_speech_duration_ms {
+                return self.handle_speech_detected();
+            }
+            return false;
         }
+
+        self.speech_start_time = None;
         false
     }
 
@@ -57,6 +78,7 @@ impl BargeInDetector {
         }
 
         self.last_barge_in_time = now;
+        self.speech_start_time = None;
         tracing::info!("Barge-in detected! Triggering interrupt...");
         if let Some(cb) = &self.on_barge_in {
             cb();
@@ -85,15 +107,19 @@ impl BargeInDetector {
 
     pub fn activate(&mut self) {
         self.is_active = true;
+        self.speech_start_time = None;
     }
 
     pub fn deactivate(&mut self) {
         self.is_active = false;
+        self.speech_start_time = None;
     }
 
+    #[allow(dead_code)]
     pub fn reset(&mut self) {
         self.is_active = false;
         self.last_barge_in_time = 0;
+        self.speech_start_time = None;
     }
 
     pub fn on_barge_in(&mut self, callback: Box<dyn Fn() + Send + Sync>) {

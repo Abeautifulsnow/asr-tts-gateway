@@ -1,1 +1,8 @@
 target
+.agents
+.claude
+.codex
+.opencode
+.trellis
+.env
+.cargo

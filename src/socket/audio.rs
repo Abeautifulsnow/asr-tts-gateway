@@ -60,7 +60,7 @@ pub async fn handle_connection(socket: SocketRef, session_mgr: Arc<SessionManage
                             tracing::info!("[{session_id}] Session started");
                         }
                         Err(e) => {
-                            emit_error(&socket, "SESSION_START_ERROR", &e);
+                            emit_error(&socket, "SESSION_START_ERROR", &e.to_string());
                         }
                     }
                 }
@@ -109,7 +109,7 @@ pub async fn handle_connection(socket: SocketRef, session_mgr: Arc<SessionManage
 
                             if let Err(e) = asr.start_session(sid_str).await {
                                 tracing::error!("[{sid_str}] ASR start_session error: {e}");
-                                emit_error(&socket, "ASR_START_ERROR", &e);
+                                emit_provider_error(&socket, &e);
                                 return;
                             }
 
@@ -228,7 +228,7 @@ pub async fn handle_connection(socket: SocketRef, session_mgr: Arc<SessionManage
                     }
                     Err(e) => {
                         tracing::error!("[{sid_str}] ASR final error: {e}");
-                        emit_error(socket, "ASR_ERROR", &e);
+                        emit_provider_error(socket, &e);
                     }
                 }
 
@@ -266,7 +266,14 @@ pub async fn handle_connection(socket: SocketRef, session_mgr: Arc<SessionManage
                             // Session.synthesize 内部调用 tts_provider.start_sentence
                             // TTS provider 的 on_audio_chunk 回调会自动 emit audio_chunk
                             // on_sentence_done 回调会自动 emit audio_done
-                            s.synthesize(&payload.text, payload.sentence_id);
+                            if let Err(e) = s.synthesize(&payload.text, payload.sentence_id).await {
+                                tracing::error!(
+                                    "[{}] TTS synthesize error: {e}",
+                                    payload.session_id
+                                );
+                                emit_provider_error(&socket, &e);
+                                return;
+                            }
                             tracing::debug!(
                                 "[{}] Synthesize sentence {}: \"{}\"",
                                 payload.session_id,
@@ -286,14 +293,29 @@ pub async fn handle_connection(socket: SocketRef, session_mgr: Arc<SessionManage
         let sm = session_mgr.clone();
         socket.on(
             "stop-synthesis",
-            move |_socket: SocketRef, Data(data): Data<serde_json::Value>| {
+            move |socket: SocketRef, Data(data): Data<serde_json::Value>| {
                 let sm = sm.clone();
                 async move {
                     let sid_str = data["sessionId"].as_str().unwrap_or("");
                     if let Some(session) = sm.get_session(sid_str) {
                         let mut s = session.lock().await;
-                        s.stop_synthesis();
+                        if let Err(e) = s.stop_synthesis().await {
+                            tracing::error!("[{sid_str}] Synthesis stop error: {e}");
+                            emit_provider_error(&socket, &e);
+                            return;
+                        }
+                        socket
+                            .emit(
+                                "audio_stopped",
+                                &serde_json::json!({
+                                    "sessionId": sid_str,
+                                    "remainingSentences": 0,
+                                }),
+                            )
+                            .ok();
                         tracing::debug!("[{sid_str}] Synthesis stopped");
+                    } else {
+                        emit_error(&socket, "SESSION_NOT_FOUND", "Session not found");
                     }
                 }
             },
@@ -319,7 +341,13 @@ pub async fn handle_connection(socket: SocketRef, session_mgr: Arc<SessionManage
                         Some(session) => {
                             let mut s = session.lock().await;
                             // feed_text_chunk 内部会自动按句子边界切分并触发 TTS
-                            s.feed_text_chunk(&payload.text);
+                            if let Err(e) = s.feed_text_chunk(&payload.text).await {
+                                tracing::error!(
+                                    "[{}] TTS text chunk error: {e}",
+                                    payload.session_id
+                                );
+                                emit_provider_error(&socket, &e);
+                            }
                         }
                         None => emit_error(&socket, "SESSION_NOT_FOUND", "Session not found"),
                     }
@@ -340,7 +368,10 @@ pub async fn handle_connection(socket: SocketRef, session_mgr: Arc<SessionManage
                     match sm.get_session(sid_str) {
                         Some(session) => {
                             let mut s = session.lock().await;
-                            s.flush_text();
+                            if let Err(e) = s.flush_text().await {
+                                tracing::error!("[{sid_str}] TTS text flush error: {e}");
+                                emit_provider_error(&socket, &e);
+                            }
                         }
                         None => emit_error(&socket, "SESSION_NOT_FOUND", "Session not found"),
                     }
@@ -366,8 +397,24 @@ pub async fn handle_connection(socket: SocketRef, session_mgr: Arc<SessionManage
                     };
                     match sm.get_session(&payload.session_id) {
                         Some(session) => {
+                            socket
+                                .emit(
+                                    "audio_stopped",
+                                    &serde_json::json!({
+                                        "sessionId": payload.session_id,
+                                        "remainingSentences": 0,
+                                    }),
+                                )
+                                .ok();
                             let mut s = session.lock().await;
-                            s.speak_full_text(&payload.text);
+                            if let Err(e) = s.speak_full_text(&payload.text).await {
+                                tracing::error!(
+                                    "[{}] TTS speak text error: {e}",
+                                    payload.session_id
+                                );
+                                emit_provider_error(&socket, &e);
+                                return;
+                            }
                             tracing::info!(
                                 "[{}] SpeakText: len={}",
                                 payload.session_id,
@@ -489,7 +536,7 @@ impl AsrAudioPayload {
     }
 }
 
-fn decode_audio_value(value: &serde_json::Value) -> Option<bytes::Bytes> {
+pub(crate) fn decode_audio_value(value: &serde_json::Value) -> Option<bytes::Bytes> {
     if let Some(s) = value.as_str() {
         return base64::Engine::decode(&base64::engine::general_purpose::STANDARD, s)
             .ok()
@@ -518,12 +565,36 @@ fn decode_audio_value(value: &serde_json::Value) -> Option<bytes::Bytes> {
 
 fn emit_error(socket: &SocketRef, code: &str, message: &str) {
     socket
-        .emit(
-            "error",
-            &ErrorEvent {
-                code: code.to_string(),
-                message: message.to_string(),
-            },
-        )
+        .emit("error", &crate::error::SocketError::new(code, message))
         .ok();
+}
+
+fn emit_provider_error(socket: &SocketRef, err: &crate::providers::ProviderError) {
+    socket
+        .emit("error", &crate::error::SocketError::from(err))
+        .ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_audio_value;
+
+    #[test]
+    fn decodes_base64_audio_value() {
+        let value = serde_json::json!("AQID");
+        let audio = decode_audio_value(&value).expect("base64 audio");
+        assert_eq!(&audio[..], &[1, 2, 3]);
+    }
+
+    #[test]
+    fn decodes_nested_array_audio_value() {
+        let value = serde_json::json!({ "data": [0, 127, 255] });
+        let audio = decode_audio_value(&value).expect("array audio");
+        assert_eq!(&audio[..], &[0, 127, 255]);
+    }
+
+    #[test]
+    fn rejects_invalid_audio_value() {
+        assert!(decode_audio_value(&serde_json::json!({ "audio": true })).is_none());
+    }
 }

@@ -16,6 +16,7 @@ pub struct AppConfig {
 
     // 阿里云
     pub dashscope_api_key: String,
+    pub aliyun_asr_model: String,
     pub aliyun_tts_model: String,
     pub aliyun_asr_url: String,
     pub aliyun_tts_url: String,
@@ -49,6 +50,7 @@ impl AppConfig {
             vllm_ws_path: env_or("VLLM_WS_PATH", "/v1/audio/speech/stream".to_string()),
 
             dashscope_api_key: env_or("DASHSCOPE_API_KEY", String::new()),
+            aliyun_asr_model: env_or("ALIYUN_ASR_MODEL", "qwen3-asr-flash-realtime".to_string()),
             aliyun_tts_model: env_or(
                 "ALIYUN_TTS_MODEL",
                 "qwen3-tts-instruct-flash-realtime".to_string(),

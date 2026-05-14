@@ -48,11 +48,10 @@ impl SessionManager {
         session_id: &str,
         socket_id: &str,
         options: StartSessionOptions,
-    ) -> Result<Arc<Mutex<VoiceSession>>, String> {
+    ) -> Result<Arc<Mutex<VoiceSession>>, crate::error::AppError> {
         if self.sessions.len() >= self.max_concurrent {
-            return Err(format!(
-                "Max concurrent sessions ({}) reached",
-                self.max_concurrent
+            return Err(crate::error::AppError::SessionLimitReached(
+                self.max_concurrent,
             ));
         }
 
@@ -83,6 +82,7 @@ impl SessionManager {
         {
             let io = self.io.clone();
             let sid = session_id.to_string();
+            let log_sid = sid.clone();
             let socket_id = socket_id.to_string();
             let session_for_audio = session.clone();
             let guard = session.lock().await;
@@ -109,11 +109,15 @@ impl SessionManager {
                         }
                     }
                 }))
-                .await;
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!("[{log_sid}] Register TTS audio callback failed: {e}")
+                });
         }
         {
             let io = self.io.clone();
             let sid = session_id.to_string();
+            let log_sid = sid.clone();
             let socket_id = socket_id.to_string();
             let guard = session.lock().await;
             guard
@@ -132,11 +136,15 @@ impl SessionManager {
                         }
                     }
                 }))
-                .await;
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!("[{log_sid}] Register TTS sentence callback failed: {e}")
+                });
         }
         {
             let io = self.io.clone();
             let sid = session_id.to_string();
+            let log_sid = sid.clone();
             let socket_id = socket_id.to_string();
             let session_for_done = session.clone();
             let guard = session.lock().await;
@@ -161,14 +169,48 @@ impl SessionManager {
                         }
                     }
                 }))
-                .await;
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!("[{log_sid}] Register TTS done callback failed: {e}")
+                });
+        }
+        {
+            let io = self.io.clone();
+            let socket_id = socket_id.to_string();
+            let guard = session.lock().await;
+            guard
+                .tts_provider()
+                .on_error(Box::new(move |err| {
+                    if let Some(ns) = io.of("/audio") {
+                        if let Some(socket) = ns.get_socket(socket_id.parse().unwrap_or_default()) {
+                            socket
+                                .emit("error", &crate::error::SocketError::from(&err))
+                                .ok();
+                        }
+                    }
+                }))
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!("[{session_id}] Register TTS error callback failed: {e}")
+                });
         }
         {
             let tts = {
                 let guard = session.lock().await;
                 guard.tts_provider_arc()
             };
-            tts.preconnect().await;
+            if let Err(e) = tts.preconnect().await {
+                tracing::warn!("[{session_id}] TTS preconnect failed: {e}");
+            }
+        }
+        {
+            let asr = {
+                let guard = session.lock().await;
+                guard.asr_provider()
+            };
+            if let Err(e) = asr.preconnect().await {
+                tracing::warn!("[{session_id}] ASR preconnect failed: {e}");
+            }
         }
 
         // ── 注册 session 级回调 → socket emit ──────────────────
@@ -252,7 +294,9 @@ impl SessionManager {
                 let session = session_for_barge.clone();
                 spawn_logged("session_barge_action", async move {
                     let mut guard = session.lock().await;
-                    guard.handle_barge_in();
+                    if let Err(e) = guard.handle_barge_in().await {
+                        tracing::warn!("Barge-in stop failed: {e}");
+                    }
                 });
             }));
         }
@@ -338,13 +382,7 @@ impl SessionManager {
                                 }
                                 Err(e) => {
                                     socket
-                                        .emit(
-                                            "error",
-                                            &serde_json::json!({
-                                                "code": "ASR_ERROR",
-                                                "message": e,
-                                            }),
-                                        )
+                                        .emit("error", &crate::error::SocketError::from(&e))
                                         .ok();
                                 }
                             }
@@ -375,7 +413,29 @@ impl SessionManager {
                         guard.handle_asr_interim(&text);
                     });
                 }))
-                .await;
+                .await
+                .unwrap_or_else(|e| tracing::warn!("Register ASR interim callback failed: {e}"));
+            drop(guard);
+        }
+
+        // ── 注册 ASR error 回调 → socket emit ──
+        {
+            let io = self.io.clone();
+            let socket_id = socket_id.to_string();
+            let guard = session.lock().await;
+            guard
+                .asr_provider()
+                .on_error(Box::new(move |err| {
+                    if let Some(ns) = io.of("/audio") {
+                        if let Some(socket) = ns.get_socket(socket_id.parse().unwrap_or_default()) {
+                            socket
+                                .emit("error", &crate::error::SocketError::from(&err))
+                                .ok();
+                        }
+                    }
+                }))
+                .await
+                .unwrap_or_else(|e| tracing::warn!("Register ASR error callback failed: {e}"));
             drop(guard);
         }
 
@@ -449,6 +509,7 @@ impl SessionManager {
         });
     }
 
+    #[allow(dead_code)]
     pub fn active_count(&self) -> usize {
         self.sessions.len()
     }

@@ -2,6 +2,7 @@ use std::fmt;
 
 /// 统一错误类型
 #[derive(Debug)]
+#[allow(dead_code)]
 pub enum AppError {
     SessionNotFound(String),
     SessionLimitReached(usize),
@@ -10,6 +11,12 @@ pub enum AppError {
     TtsError(String),
     ConfigError(String),
     Internal(String),
+}
+
+impl From<crate::providers::ProviderError> for AppError {
+    fn from(err: crate::providers::ProviderError) -> Self {
+        AppError::ProviderError(err.to_string())
+    }
 }
 
 impl fmt::Display for AppError {
@@ -37,6 +44,15 @@ pub struct SocketError {
     pub message: String,
 }
 
+impl SocketError {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
 impl From<&AppError> for SocketError {
     fn from(err: &AppError) -> Self {
         let code = match err {
@@ -51,6 +67,15 @@ impl From<&AppError> for SocketError {
         SocketError {
             code: code.to_string(),
             message: err.to_string(),
+        }
+    }
+}
+
+impl From<&crate::providers::ProviderError> for SocketError {
+    fn from(err: &crate::providers::ProviderError) -> Self {
+        SocketError {
+            code: err.code_str().to_string(),
+            message: err.message().to_string(),
         }
     }
 }

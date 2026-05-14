@@ -5,12 +5,6 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize)]
-pub struct SessionIdPayload {
-    #[serde(rename = "sessionId")]
-    pub session_id: String,
-}
-
-#[derive(Debug, Deserialize)]
 pub struct SynthesizePayload {
     #[serde(rename = "sessionId")]
     pub session_id: String,
@@ -31,12 +25,6 @@ pub struct TtsSpeakTextPayload {
     #[serde(rename = "sessionId")]
     pub session_id: String,
     pub text: String,
-}
-
-#[derive(Serialize)]
-pub struct ErrorEvent {
-    pub code: String,
-    pub message: String,
 }
 
 #[derive(Serialize)]

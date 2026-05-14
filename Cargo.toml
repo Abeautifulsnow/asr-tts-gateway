@@ -41,3 +41,20 @@ chrono = "0.4"
 regex = "1"
 async-trait = "0.1"
 futures-util = "0.3"
+
+[profile.dev]
+opt-level = 1       # 轻度优化，编译速度影响不大但运行时快很多
+
+# compile config
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true        # 去掉符号表，减小二进制体积
+panic = "abort"     # panic 时直接 abort，省掉 unwind 逻辑
+debug = 1              # 保留调试信息，方便分析性能问题
+
+[profile.release.package.serde]
+opt-level = 3              # 为 serde 包启用最高优化
+codegen-units = 1          # 为 serde 包使用单个代码生成单元
+

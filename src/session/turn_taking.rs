@@ -142,6 +142,7 @@ impl TurnTakingManager {
         }
     }
 
+    #[allow(dead_code)]
     pub fn reset(&mut self) {
         self.status = TurnStatus::Idle;
         self.current_turn = None;
@@ -163,6 +164,7 @@ impl TurnTakingManager {
         self.on_state_change = Some(callback);
     }
 
+    #[allow(dead_code)]
     pub fn on_interrupt(&mut self, callback: Box<dyn Fn() + Send + Sync>) {
         self.on_interrupt = Some(callback);
     }

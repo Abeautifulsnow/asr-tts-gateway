@@ -10,7 +10,7 @@ use axum::{
     Json, Router,
 };
 
-use crate::providers::ProviderFactory;
+use crate::providers::{ProviderErrorCode, ProviderFactory};
 
 #[derive(Clone)]
 struct AppState {
@@ -64,7 +64,7 @@ async fn asr(
 
     tracing::info!("ASR request, audio size: {} bytes", audio.len());
 
-    match state.factory.get_asr().recognize(&audio, "http-api").await {
+    match state.factory.recognize_once(&audio, "http-api").await {
         Ok(result) => Ok(Json(serde_json::json!({
             "text": result.text,
             "language": result.language,
@@ -72,9 +72,17 @@ async fn asr(
         }))),
         Err(e) => {
             tracing::error!("ASR error: {e}");
+            let status = if e.code() == ProviderErrorCode::Busy {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
             Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e })),
+                status,
+                Json(serde_json::json!({
+                    "error": e.message(),
+                    "code": e.code_str(),
+                })),
             ))
         }
     }
@@ -94,6 +102,7 @@ async fn diagnose(State(state): State<AppState>) -> impl IntoResponse {
             },
             "aliyun": {
                 "apiKey": if config.dashscope_api_key.is_empty() { "" } else { "***" },
+                "asrModel": config.aliyun_asr_model,
                 "ttsModel": config.aliyun_tts_model,
             },
             "session": {

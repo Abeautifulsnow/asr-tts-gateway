@@ -76,6 +76,11 @@ VOICE_MODE=vllm
 # 服务端口
 PORT=9999
 
+# Logging
+# RUST_LOG 支持 tracing EnvFilter，例如：sime_asr_tts=debug,tower_http=info
+LOG_LEVEL=info
+LOG_LOCATION=false
+
 # vLLM 配置
 VLLM_BASE_URL=http://localhost:8000
 VLLM_ASR_MODEL=Qwen/Qwen3-ASR-1.7B
@@ -84,18 +89,19 @@ VLLM_MAX_CONCURRENT=50
 
 # 阿里云配置
 DASHSCOPE_API_KEY=your-api-key
+ALIYUN_ASR_MODEL=qwen3-asr-flash-realtime
 ALIYUN_TTS_MODEL=qwen3-tts-instruct-flash-realtime
 
-# Session 配置
-MAX_CONCURRENT_SESSIONS=50
-SESSION_IDLE_TIMEOUT_MS=30000
+# Session 配置（本地开发/联调推荐）
+MAX_CONCURRENT_SESSIONS=20
+SESSION_IDLE_TIMEOUT_MS=60000
 
-# Audio 配置
+# Audio 配置（推荐保持 provider 兼容采样率）
 ASR_SAMPLE_RATE=16000
 TTS_SAMPLE_RATE=24000
 
-# CORS
-ALLOWED_ORIGINS=http://localhost:3000
+# CORS（本地前端常用地址）
+ALLOWED_ORIGINS=http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173
 ```
 
 ## 运行

@@ -11,10 +11,11 @@ mod task;
 
 use std::sync::Arc;
 
+use axum::http::Method;
 use axum::Router;
 use socketioxide::extract::SocketRef;
 use socketioxide::SocketIo;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowHeaders, CorsLayer};
 use tracing_subscriber::{fmt, EnvFilter};
 
 use config::AppConfig;
@@ -22,10 +23,18 @@ use providers::ProviderFactory;
 
 #[tokio::main]
 async fn main() {
+    dotenvy::dotenv().ok();
+    let log_filter = std::env::var("RUST_LOG")
+        .or_else(|_| std::env::var("LOG_LEVEL").map(|level| format!("sime_asr_tts={level},info")))
+        .unwrap_or_else(|_| "info".to_string());
+    let log_location = std::env::var("LOG_LOCATION")
+        .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
+        .unwrap_or(false);
+
     fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
+        .with_env_filter(EnvFilter::try_new(log_filter).unwrap_or_else(|_| EnvFilter::new("info")))
+        .with_file(log_location)
+        .with_line_number(log_location)
         .init();
 
     let config = AppConfig::from_env();
@@ -63,8 +72,8 @@ async fn main() {
 
     let cors = CorsLayer::new()
         .allow_origin(origins)
-        .allow_methods(Any)
-        .allow_headers(Any)
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers(AllowHeaders::mirror_request())
         .allow_credentials(true);
 
     let app = Router::new()

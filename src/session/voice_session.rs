@@ -6,7 +6,9 @@ use std::sync::{Arc, LazyLock};
 use super::barge_in::BargeInDetector;
 use super::turn_taking::TurnTakingManager;
 use super::types::*;
-use crate::providers::{AsrProvider, AsrSessionConfig, TtsProvider, TtsSessionConfig};
+use crate::providers::{
+    AsrProvider, AsrSessionConfig, ProviderResult, TtsProvider, TtsSessionConfig,
+};
 
 /// 自动静默检测阈值：连续 N 次相同 interim 文本则触发 auto-endpoint
 const SILENCE_STABLE_THRESHOLD: u32 = 3;
@@ -43,11 +45,16 @@ type BargeActionCb = Box<dyn Fn() + Send + Sync>;
 
 pub struct VoiceSession {
     pub session_id: String,
+    #[allow(dead_code)]
     pub user_id: String,
+    #[allow(dead_code)]
     pub voice: String,
+    #[allow(dead_code)]
     pub instructions: Option<String>,
+    #[allow(dead_code)]
     pub language: String,
     pub status: SessionStatus,
+    #[allow(dead_code)]
     pub created_at: std::time::Instant,
     last_activity: std::time::Instant,
 
@@ -105,7 +112,8 @@ impl VoiceSession {
                 language: options.language.clone(),
                 sample_rate: asr_sample_rate,
             })
-            .await;
+            .await
+            .unwrap_or_else(|e| tracing::warn!("[{session_id}] ASR configure failed: {e}"));
 
         // 配置 TTS provider（传递完整会话参数）
         tts_provider
@@ -118,7 +126,8 @@ impl VoiceSession {
                 ref_text: options.ref_text.clone(),
                 sample_rate: tts_sample_rate,
             })
-            .await;
+            .await
+            .unwrap_or_else(|e| tracing::warn!("[{session_id}] TTS configure failed: {e}"));
 
         let sid = session_id.clone();
         let mut session = Self {
@@ -338,13 +347,14 @@ impl VoiceSession {
         self.status = IDLE;
     }
 
-    pub fn handle_barge_in(&mut self) {
-        self.tts_provider.stop();
+    pub async fn handle_barge_in(&mut self) -> ProviderResult<()> {
+        self.tts_provider.stop().await?;
         self.tts_buffer.clear();
         self.tts_send_index = 0;
         self.status = LISTENING;
         self.turn_manager.handle_barge_in();
         self.barge_in.deactivate();
+        Ok(())
     }
 
     pub fn on_tts_audio_chunk(&mut self) {
@@ -396,9 +406,9 @@ impl VoiceSession {
     // ── TTS ──────────────────────────────────────────────────────
 
     /// 接收流式文本，按句子边界切分，触发 TTS 合成
-    pub fn feed_text_chunk(&mut self, text: &str) {
+    pub async fn feed_text_chunk(&mut self, text: &str) -> ProviderResult<()> {
         self.tts_buffer.push_str(text);
-        self.try_flush_sentence();
+        let sentences = self.take_ready_sentences();
         // llm_stream 回调（非完成）
         if self.is_full_duplex {
             for cb in &self.on_llm_stream {
@@ -406,14 +416,16 @@ impl VoiceSession {
             }
         }
         self.touch();
+        self.synthesize_many(sentences).await
     }
 
     /// 流结束，冲刷剩余文本
-    pub fn flush_text(&mut self) {
+    pub async fn flush_text(&mut self) -> ProviderResult<()> {
+        let mut sentences = Vec::new();
         let remaining = self.tts_buffer.trim().to_string();
         self.tts_buffer.clear();
         if !remaining.is_empty() {
-            self.synthesize(&remaining, self.tts_send_index);
+            sentences.push((remaining, self.tts_send_index));
             self.tts_send_index += 1;
         }
         // llm_stream 完成回调
@@ -422,9 +434,16 @@ impl VoiceSession {
                 cb(&self.session_id, "", true);
             }
         }
+        self.synthesize_many(sentences).await
     }
 
-    fn try_flush_sentence(&mut self) {
+    fn take_ready_sentences(&mut self) -> Vec<(String, u32)> {
+        let mut sentences = Vec::new();
+        self.collect_ready_sentences(&mut sentences);
+        sentences
+    }
+
+    fn collect_ready_sentences(&mut self, sentences: &mut Vec<(String, u32)>) {
         let buf = self.tts_buffer.clone();
         if buf.is_empty() {
             return;
@@ -439,9 +458,9 @@ impl VoiceSession {
             let sentence = buf[..idx].trim().to_string();
             if sentence.len() >= min_length {
                 self.tts_buffer = buf[idx..].to_string();
-                self.synthesize(&sentence, self.tts_send_index);
+                sentences.push((sentence, self.tts_send_index));
                 self.tts_send_index += 1;
-                self.try_flush_sentence();
+                self.collect_ready_sentences(sentences);
                 return;
             }
         }
@@ -452,21 +471,28 @@ impl VoiceSession {
                 let sentence = buf[..idx].trim().to_string();
                 if sentence.len() >= std::cmp::min(min_length, 10) {
                     self.tts_buffer = buf[idx..].to_string();
-                    self.synthesize(&sentence, self.tts_send_index);
+                    sentences.push((sentence, self.tts_send_index));
                     self.tts_send_index += 1;
                     return;
                 }
             }
-            self.synthesize(&buf, self.tts_send_index);
+            sentences.push((buf, self.tts_send_index));
             self.tts_send_index += 1;
             self.tts_buffer.clear();
         }
     }
 
-    pub fn synthesize(&mut self, text: &str, sentence_id: u32) {
+    async fn synthesize_many(&mut self, sentences: Vec<(String, u32)>) -> ProviderResult<()> {
+        for (text, sentence_id) in sentences {
+            self.synthesize(&text, sentence_id).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn synthesize(&mut self, text: &str, sentence_id: u32) -> ProviderResult<()> {
         let clean = sanitize_text_for_tts(text);
         if clean.is_empty() {
-            return;
+            return Ok(());
         }
         self.status = SPEAKING;
 
@@ -483,25 +509,29 @@ impl VoiceSession {
             self.turn_manager.on_ai_speech_start();
             self.barge_in.activate();
         }
-        self.tts_provider.start_sentence(sentence_id, &clean);
-        self.tts_provider.end_sentence();
+        self.tts_provider
+            .start_sentence(sentence_id, &clean)
+            .await?;
+        self.tts_provider.end_sentence().await?;
         self.touch();
+        Ok(())
     }
 
-    pub fn stop_synthesis(&mut self) {
-        self.tts_provider.stop();
+    pub async fn stop_synthesis(&mut self) -> ProviderResult<()> {
+        self.tts_provider.stop().await?;
         self.tts_buffer.clear();
         self.tts_send_index = 0;
         self.status = IDLE;
         if self.is_full_duplex {
             self.barge_in.deactivate();
         }
+        Ok(())
     }
 
-    pub fn speak_full_text(&mut self, text: &str) {
-        self.stop_synthesis();
-        self.feed_text_chunk(text);
-        self.flush_text();
+    pub async fn speak_full_text(&mut self, text: &str) -> ProviderResult<()> {
+        self.stop_synthesis().await?;
+        self.feed_text_chunk(text).await?;
+        self.flush_text().await
     }
 
     pub fn is_idle_for(&self, timeout_ms: u64) -> bool {
@@ -509,9 +539,18 @@ impl VoiceSession {
     }
 
     pub async fn destroy(&self) {
-        self.asr_provider.cancel_session().await;
-        self.asr_provider.destroy().await;
-        self.tts_provider.destroy().await;
+        if let Err(e) = self.asr_provider.cancel_session().await {
+            tracing::warn!(
+                "[{}] ASR cancel failed during destroy: {e}",
+                self.session_id
+            );
+        }
+        if let Err(e) = self.asr_provider.destroy().await {
+            tracing::warn!("[{}] ASR destroy failed: {e}", self.session_id);
+        }
+        if let Err(e) = self.tts_provider.destroy().await {
+            tracing::warn!("[{}] TTS destroy failed: {e}", self.session_id);
+        }
         tracing::info!("[{}] Session destroyed", self.session_id);
     }
 }
@@ -567,4 +606,158 @@ pub fn sanitize_text_for_tts(text: &str) -> String {
     s = RE_SPACE.replace_all(&s, " ").trim().to_string();
 
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tokio::sync::Mutex;
+
+    struct FakeAsrProvider;
+
+    #[async_trait]
+    impl AsrProvider for FakeAsrProvider {
+        async fn init(&self) -> ProviderResult<()> {
+            Ok(())
+        }
+
+        async fn recognize(
+            &self,
+            _audio: &[u8],
+            _session_id: &str,
+        ) -> ProviderResult<crate::providers::AsrResult> {
+            Ok(crate::providers::AsrResult {
+                text: String::new(),
+                language: Some("zh".to_string()),
+                emotion: None,
+            })
+        }
+
+        async fn start_session(&self, _session_id: &str) -> ProviderResult<()> {
+            Ok(())
+        }
+
+        async fn send_audio(&self, _audio: Bytes) -> ProviderResult<()> {
+            Ok(())
+        }
+
+        async fn end_session(&self) -> ProviderResult<crate::providers::AsrResult> {
+            self.recognize(&[], "test").await
+        }
+
+        async fn cancel_session(&self) -> ProviderResult<()> {
+            Ok(())
+        }
+
+        async fn health_check(&self) -> (bool, Option<u64>) {
+            (true, Some(0))
+        }
+
+        async fn state(&self) -> crate::providers::ProviderState {
+            crate::providers::ProviderState::Ready
+        }
+
+        async fn destroy(&self) -> ProviderResult<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeTtsProvider {
+        stop_count: AtomicUsize,
+        started: Mutex<Vec<(u32, String)>>,
+    }
+
+    #[async_trait]
+    impl TtsProvider for FakeTtsProvider {
+        async fn init(&self) -> ProviderResult<()> {
+            Ok(())
+        }
+
+        async fn configure(&self, _config: &TtsSessionConfig) -> ProviderResult<()> {
+            Ok(())
+        }
+
+        async fn start_sentence(&self, sentence_id: u32, text: &str) -> ProviderResult<()> {
+            self.started
+                .lock()
+                .await
+                .push((sentence_id, text.to_string()));
+            Ok(())
+        }
+
+        async fn end_sentence(&self) -> ProviderResult<()> {
+            Ok(())
+        }
+
+        async fn stop(&self) -> ProviderResult<()> {
+            self.stop_count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn health_check(&self) -> (bool, Option<u64>) {
+            (true, Some(0))
+        }
+
+        async fn state(&self) -> crate::providers::ProviderState {
+            crate::providers::ProviderState::Ready
+        }
+
+        async fn destroy(&self) -> ProviderResult<()> {
+            Ok(())
+        }
+    }
+
+    fn start_options() -> StartSessionOptions {
+        StartSessionOptions {
+            user_id: "u1".to_string(),
+            voice: "vivian".to_string(),
+            instructions: None,
+            language: "Auto".to_string(),
+            task_type: None,
+            ref_audio: None,
+            ref_text: None,
+        }
+    }
+
+    #[test]
+    fn sanitize_text_removes_markdown_for_tts() {
+        let input = "# Title\n**你好** [link](https://example.com)\n`code`\n1.5";
+        let output = sanitize_text_for_tts(input);
+        assert!(!output.contains('#'));
+        assert!(!output.contains("**"));
+        assert!(!output.contains("https://"));
+        assert!(output.contains("1点5"));
+    }
+
+    #[tokio::test]
+    async fn speak_full_text_waits_for_stop_before_starting_new_sentence() {
+        let tts = Arc::new(FakeTtsProvider::default());
+        let mut session = VoiceSession::new(
+            "s1".to_string(),
+            start_options(),
+            Arc::new(FakeAsrProvider),
+            tts.clone(),
+            16000,
+            24000,
+        )
+        .await;
+
+        session
+            .speak_full_text("这是一个足够长的测试句子，用于触发语音合成。")
+            .await
+            .expect("speak text");
+
+        assert_eq!(tts.stop_count.load(Ordering::SeqCst), 1);
+        let started = tts.started.lock().await;
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0].0, 0);
+        assert!(started[0].1.contains("测试句子"));
+    }
 }
