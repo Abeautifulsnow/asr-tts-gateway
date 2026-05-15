@@ -14,6 +14,17 @@ use tokio::sync::Mutex;
 
 use crate::providers::ProviderFactory;
 use crate::task::spawn_logged;
+use socketioxide::socket::Sid;
+
+fn parse_socket_id(socket_id: &str) -> Option<Sid> {
+    match socket_id.parse() {
+        Ok(sid) => Some(sid),
+        Err(e) => {
+            tracing::warn!("Invalid Socket.IO sid `{socket_id}`: {e}");
+            None
+        }
+    }
+}
 
 /// Session 管理器：管理所有活跃的语音会话
 pub struct SessionManager {
@@ -49,6 +60,12 @@ impl SessionManager {
         socket_id: &str,
         options: StartSessionOptions,
     ) -> Result<Arc<Mutex<VoiceSession>>, crate::error::AppError> {
+        if parse_socket_id(socket_id).is_none() {
+            return Err(crate::error::AppError::Internal(format!(
+                "Invalid Socket.IO sid: {socket_id}"
+            )));
+        }
+
         if self.sessions.len() >= self.max_concurrent {
             return Err(crate::error::AppError::SessionLimitReached(
                 self.max_concurrent,
@@ -95,7 +112,9 @@ impl SessionManager {
                         guard.on_tts_audio_chunk();
                     });
                     if let Some(ns) = io.of("/audio") {
-                        if let Some(socket) = ns.get_socket(socket_id.parse().unwrap_or_default()) {
+                        if let Some(socket) =
+                            parse_socket_id(&socket_id).and_then(|sid| ns.get_socket(sid))
+                        {
                             socket
                                 .emit(
                                     "audio_chunk",
@@ -124,7 +143,9 @@ impl SessionManager {
                 .tts_provider()
                 .on_sentence_done(Box::new(move |sentence_id| {
                     if let Some(ns) = io.of("/audio") {
-                        if let Some(socket) = ns.get_socket(socket_id.parse().unwrap_or_default()) {
+                        if let Some(socket) =
+                            parse_socket_id(&socket_id).and_then(|sid| ns.get_socket(sid))
+                        {
                             socket
                                 .emit(
                                     "audio_done",
@@ -157,7 +178,9 @@ impl SessionManager {
                         guard.on_tts_session_done();
                     });
                     if let Some(ns) = io.of("/audio") {
-                        if let Some(socket) = ns.get_socket(socket_id.parse().unwrap_or_default()) {
+                        if let Some(socket) =
+                            parse_socket_id(&socket_id).and_then(|sid| ns.get_socket(sid))
+                        {
                             socket
                                 .emit(
                                     "session.done",
@@ -182,7 +205,9 @@ impl SessionManager {
                 .tts_provider()
                 .on_error(Box::new(move |err| {
                     if let Some(ns) = io.of("/audio") {
-                        if let Some(socket) = ns.get_socket(socket_id.parse().unwrap_or_default()) {
+                        if let Some(socket) =
+                            parse_socket_id(&socket_id).and_then(|sid| ns.get_socket(sid))
+                        {
                             socket
                                 .emit("error", &crate::error::SocketError::from(&err))
                                 .ok();
@@ -220,7 +245,9 @@ impl SessionManager {
             let mut guard = session.lock().await;
             guard.on_transcription(Box::new(move |_sid, text, lang, is_final| {
                 if let Some(ns) = io.of("/audio") {
-                    if let Some(socket) = ns.get_socket(socket_id.parse().unwrap_or_default()) {
+                    if let Some(socket) =
+                        parse_socket_id(&socket_id).and_then(|sid| ns.get_socket(sid))
+                    {
                         socket
                             .emit(
                                 "transcription",
@@ -242,7 +269,9 @@ impl SessionManager {
             let mut guard = session.lock().await;
             guard.on_turn_state_change(Box::new(move |_sid, state| {
                 if let Some(ns) = io.of("/audio") {
-                    if let Some(socket) = ns.get_socket(socket_id.parse().unwrap_or_default()) {
+                    if let Some(socket) =
+                        parse_socket_id(&socket_id).and_then(|sid| ns.get_socket(sid))
+                    {
                         socket
                             .emit(
                                 "turn_state",
@@ -264,7 +293,9 @@ impl SessionManager {
             let mut guard = session.lock().await;
             guard.on_barge_in_detected(Box::new(move |_sid, timestamp| {
                 if let Some(ns) = io.of("/audio") {
-                    if let Some(socket) = ns.get_socket(socket_id.parse().unwrap_or_default()) {
+                    if let Some(socket) =
+                        parse_socket_id(&socket_id).and_then(|sid| ns.get_socket(sid))
+                    {
                         socket
                             .emit(
                                 "barge_in_detected",
@@ -306,7 +337,9 @@ impl SessionManager {
             let mut guard = session.lock().await;
             guard.on_audio_start(Box::new(move |_sid, sentence_id| {
                 if let Some(ns) = io.of("/audio") {
-                    if let Some(socket) = ns.get_socket(socket_id.parse().unwrap_or_default()) {
+                    if let Some(socket) =
+                        parse_socket_id(&socket_id).and_then(|sid| ns.get_socket(sid))
+                    {
                         socket
                             .emit(
                                 "audio_start",
@@ -326,7 +359,9 @@ impl SessionManager {
             let mut guard = session.lock().await;
             guard.on_llm_stream(Box::new(move |_sid, text, is_complete| {
                 if let Some(ns) = io.of("/audio") {
-                    if let Some(socket) = ns.get_socket(socket_id.parse().unwrap_or_default()) {
+                    if let Some(socket) =
+                        parse_socket_id(&socket_id).and_then(|sid| ns.get_socket(sid))
+                    {
                         socket
                             .emit(
                                 "llm_stream",
@@ -363,7 +398,9 @@ impl SessionManager {
 
                     let result = asr.end_session().await;
                     if let Some(ns) = io.of("/audio") {
-                        if let Some(socket) = ns.get_socket(socket_id.parse().unwrap_or_default()) {
+                        if let Some(socket) =
+                            parse_socket_id(&socket_id).and_then(|sid| ns.get_socket(sid))
+                        {
                             match result {
                                 Ok(result) => {
                                     socket
@@ -427,7 +464,9 @@ impl SessionManager {
                 .asr_provider()
                 .on_error(Box::new(move |err| {
                     if let Some(ns) = io.of("/audio") {
-                        if let Some(socket) = ns.get_socket(socket_id.parse().unwrap_or_default()) {
+                        if let Some(socket) =
+                            parse_socket_id(&socket_id).and_then(|sid| ns.get_socket(sid))
+                        {
                             socket
                                 .emit("error", &crate::error::SocketError::from(&err))
                                 .ok();

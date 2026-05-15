@@ -5,4 +5,7 @@ target
 .opencode
 .trellis
 .env
+config.yaml
 .cargo
+logs/
+*.log

@@ -75,11 +75,33 @@ pub struct VllmTtsProvider {
 // 批量窗口常量
 const BATCH_DELAY_FIRST_MS: u64 = 50;
 const BATCH_DELAY_FOLLOW_MS: u64 = 150;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_WAIT_INTERVAL: Duration = Duration::from_millis(10);
+
+fn http_scheme_to_ws(url: &str) -> String {
+    if let Some(rest) = url.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        url.to_string()
+    }
+}
+
+fn ws_scheme_to_http(url: &str) -> String {
+    if let Some(rest) = url.strip_prefix("wss://") {
+        format!("https://{rest}")
+    } else if let Some(rest) = url.strip_prefix("ws://") {
+        format!("http://{rest}")
+    } else {
+        url.to_string()
+    }
+}
 
 impl VllmTtsProvider {
     pub fn new(config: &AppConfig, limit: Arc<Semaphore>) -> Self {
         let ws_url = if config.vllm_ws_base_url.is_empty() {
-            config.vllm_base_url.replace("http", "ws") + &config.vllm_ws_path
+            http_scheme_to_ws(&config.vllm_base_url) + &config.vllm_ws_path
         } else {
             config.vllm_ws_base_url.clone() + &config.vllm_ws_path
         };
@@ -127,6 +149,7 @@ impl VllmTtsProvider {
         base_url: &str,
         model: &str,
     ) -> ProviderResult<()> {
+        let wait_deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
         loop {
             let mut guard = inner.lock().await;
             if guard.is_connected && guard.ws.is_some() {
@@ -137,16 +160,31 @@ impl VllmTtsProvider {
                 break;
             }
             drop(guard);
-            tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+            let remaining = wait_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                let err = ProviderError::timeout("Timed out waiting for vLLM TTS connection");
+                Self::emit_error(inner, err.clone()).await;
+                return Err(err);
+            }
+            tokio::time::sleep(std::cmp::min(CONNECT_WAIT_INTERVAL, remaining)).await;
         }
 
         let url = format!("{base_url}?model={model}");
-        let (ws, _) = match connect_async(&url).await {
-            Ok(ws) => ws,
-            Err(e) => {
+        let (ws, _) = match tokio::time::timeout(CONNECT_TIMEOUT, connect_async(&url)).await {
+            Ok(Ok(ws)) => ws,
+            Ok(Err(e)) => {
                 let mut guard = inner.lock().await;
                 guard.is_connecting = false;
                 let err = ProviderError::connect(format!("vLLM TTS connect failed: {e}"));
+                for cb in &guard.error_handlers {
+                    cb(err.clone());
+                }
+                return Err(err);
+            }
+            Err(_) => {
+                let mut guard = inner.lock().await;
+                guard.is_connecting = false;
+                let err = ProviderError::timeout("vLLM TTS connect timed out");
                 for cb in &guard.error_handlers {
                     cb(err.clone());
                 }
@@ -589,10 +627,7 @@ impl TtsProvider for VllmTtsProvider {
 
     async fn health_check(&self) -> (bool, Option<u64>) {
         // 检查 vLLM HTTP 健康端点（与 ASR 同一服务）
-        let http_url = self
-            .base_url
-            .replace("ws://", "http://")
-            .replace("wss://", "https://");
+        let http_url = ws_scheme_to_http(&self.base_url);
         // base_url 形如 ws://host:port/v1/audio/speech/stream，取 host:port 部分
         let health_url = if let Some(idx) = http_url.find("/v1/") {
             format!("{}/health", &http_url[..idx])
@@ -638,5 +673,30 @@ impl TtsProvider for VllmTtsProvider {
         guard.sentence_done_map.clear();
         tracing::info!("VllmTtsProvider destroyed");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{http_scheme_to_ws, ws_scheme_to_http};
+
+    #[test]
+    fn converts_only_url_scheme_to_ws() {
+        let url = "https://example.com/path/http-token";
+        assert_eq!(http_scheme_to_ws(url), "wss://example.com/path/http-token");
+        assert_eq!(
+            http_scheme_to_ws("http://example.com/v1"),
+            "ws://example.com/v1"
+        );
+    }
+
+    #[test]
+    fn converts_only_url_scheme_to_http() {
+        let url = "wss://example.com/path/ws-token";
+        assert_eq!(ws_scheme_to_http(url), "https://example.com/path/ws-token");
+        assert_eq!(
+            ws_scheme_to_http("ws://example.com/v1"),
+            "http://example.com/v1"
+        );
     }
 }

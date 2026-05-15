@@ -587,10 +587,28 @@ impl TtsProvider for AliyunTtsProvider {
                     "Authorization",
                     format!("Bearer {}", self.api_key).parse().unwrap(),
                 );
-                tokio::time::timeout(Duration::from_secs(3), connect_async(request))
-                    .await
-                    .map(|result| result.is_ok())
-                    .unwrap_or(false)
+                match tokio::time::timeout(Duration::from_secs(3), connect_async(request)).await {
+                    Ok(Ok((mut ws, _))) => {
+                        match tokio::time::timeout(
+                            Duration::from_secs(1),
+                            ws.send(Message::Close(None)),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => {
+                                tracing::debug!("Aliyun TTS health check close frame failed: {e}")
+                            }
+                            Err(_) => tracing::debug!("Aliyun TTS health check close timed out"),
+                        }
+                        true
+                    }
+                    Ok(Err(e)) => {
+                        tracing::debug!("Aliyun TTS health check connect failed: {e}");
+                        false
+                    }
+                    Err(_) => false,
+                }
             }
             Err(_) => false,
         };

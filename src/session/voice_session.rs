@@ -7,7 +7,7 @@ use super::barge_in::BargeInDetector;
 use super::turn_taking::TurnTakingManager;
 use super::types::*;
 use crate::providers::{
-    AsrProvider, AsrSessionConfig, ProviderResult, TtsProvider, TtsSessionConfig,
+    AsrProvider, AsrSessionConfig, ProviderError, ProviderResult, TtsProvider, TtsSessionConfig,
 };
 
 /// 自动静默检测阈值：连续 N 次相同 interim 文本则触发 auto-endpoint
@@ -519,19 +519,44 @@ impl VoiceSession {
 
     pub async fn stop_synthesis(&mut self) -> ProviderResult<()> {
         self.tts_provider.stop().await?;
+        self.reset_tts_session_state();
+        Ok(())
+    }
+
+    fn reset_tts_session_state(&mut self) {
         self.tts_buffer.clear();
         self.tts_send_index = 0;
         self.status = IDLE;
         if self.is_full_duplex {
             self.barge_in.deactivate();
         }
-        Ok(())
     }
 
     pub async fn speak_full_text(&mut self, text: &str) -> ProviderResult<()> {
         self.stop_synthesis().await?;
-        self.feed_text_chunk(text).await?;
-        self.flush_text().await
+        if let Err(err) = self.feed_text_chunk(text).await {
+            self.cleanup_failed_full_text_synthesis(&err).await;
+            return Err(err);
+        }
+        if let Err(err) = self.flush_text().await {
+            self.cleanup_failed_full_text_synthesis(&err).await;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    async fn cleanup_failed_full_text_synthesis(&mut self, err: &ProviderError) {
+        tracing::warn!(
+            "[{}] Full-text TTS failed after stop; clearing local TTS state: {err}",
+            self.session_id
+        );
+        if let Err(stop_err) = self.tts_provider.stop().await {
+            tracing::warn!(
+                "[{}] TTS stop failed during failed full-text cleanup: {stop_err}",
+                self.session_id
+            );
+        }
+        self.reset_tts_session_state();
     }
 
     pub fn is_idle_for(&self, timeout_ms: u64) -> bool {
@@ -614,7 +639,7 @@ mod tests {
     use async_trait::async_trait;
     use bytes::Bytes;
     use std::sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     };
     use tokio::sync::Mutex;
@@ -671,6 +696,7 @@ mod tests {
     #[derive(Default)]
     struct FakeTtsProvider {
         stop_count: AtomicUsize,
+        fail_start: AtomicBool,
         started: Mutex<Vec<(u32, String)>>,
     }
 
@@ -685,6 +711,9 @@ mod tests {
         }
 
         async fn start_sentence(&self, sentence_id: u32, text: &str) -> ProviderResult<()> {
+            if self.fail_start.load(Ordering::SeqCst) {
+                return Err(ProviderError::send("forced start failure"));
+            }
             self.started
                 .lock()
                 .await
@@ -759,5 +788,30 @@ mod tests {
         assert_eq!(started.len(), 1);
         assert_eq!(started[0].0, 0);
         assert!(started[0].1.contains("测试句子"));
+    }
+
+    #[tokio::test]
+    async fn speak_full_text_cleans_local_state_when_new_synthesis_fails() {
+        let tts = Arc::new(FakeTtsProvider::default());
+        tts.fail_start.store(true, Ordering::SeqCst);
+        let mut session = VoiceSession::new(
+            "s1".to_string(),
+            start_options(),
+            Arc::new(FakeAsrProvider),
+            tts.clone(),
+            16000,
+            24000,
+        )
+        .await;
+
+        let result = session
+            .speak_full_text("这是一个足够长的失败测试句子，用于触发语音合成。")
+            .await;
+
+        assert!(result.is_err());
+        assert_eq!(tts.stop_count.load(Ordering::SeqCst), 2);
+        assert!(session.tts_buffer.is_empty());
+        assert_eq!(session.tts_send_index, 0);
+        assert_eq!(session.status, IDLE);
     }
 }

@@ -1,10 +1,23 @@
-/// 应用配置，从环境变量加载
+/// 应用配置，从 YAML 文件加载
+use serde::Deserialize;
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+const CONFIG_PATH_ENV: &str = "SIME_CONFIG";
+const DEFAULT_CONFIG_PATH: &str = "config.yaml";
 
 #[derive(Clone, Debug)]
 pub struct AppConfig {
     pub port: u16,
     pub voice_mode: String,
-    pub allowed_origins: String,
+    pub allowed_origins: Vec<String>,
+    pub log_filter: String,
+    pub log_location: bool,
+    pub log_file: Option<String>,
+    pub log_rotation: LogRotationConfig,
+    pub log_retention: LogRetentionConfig,
 
     // vLLM
     pub vllm_base_url: String,
@@ -30,55 +43,725 @@ pub struct AppConfig {
     pub tts_sample_rate: u32,
 }
 
-impl AppConfig {
-    pub fn from_env() -> Self {
-        dotenvy::dotenv().ok();
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LogRotationConfig {
+    pub max_size_bytes: u64,
+}
 
-        Self {
-            port: env_or("PORT", 9999),
-            voice_mode: env_or("VOICE_MODE", "vllm".to_string()),
-            allowed_origins: env_or("ALLOWED_ORIGINS", "http://localhost:3000".to_string()),
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LogRetentionConfig {
+    pub max_age_days: u64,
+    pub max_files: usize,
+}
 
-            vllm_base_url: env_or("VLLM_BASE_URL", "http://localhost:8000".to_string()),
-            vllm_asr_model: env_or("VLLM_ASR_MODEL", "Qwen/Qwen3-ASR-1.7B".to_string()),
-            vllm_tts_model: env_or(
-                "VLLM_TTS_MODEL",
-                "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice".to_string(),
-            ),
-            vllm_max_concurrent: env_or("VLLM_MAX_CONCURRENT", 50),
-            vllm_ws_base_url: env_or("VLLM_WS_BASE_URL", String::new()),
-            vllm_ws_path: env_or("VLLM_WS_PATH", "/v1/audio/speech/stream".to_string()),
+#[derive(Debug)]
+pub enum ConfigError {
+    Read {
+        path: PathBuf,
+        source: io::Error,
+    },
+    Parse {
+        path: PathBuf,
+        source: serde_yaml::Error,
+    },
+}
 
-            dashscope_api_key: env_or("DASHSCOPE_API_KEY", String::new()),
-            aliyun_asr_model: env_or("ALIYUN_ASR_MODEL", "qwen3-asr-flash-realtime".to_string()),
-            aliyun_tts_model: env_or(
-                "ALIYUN_TTS_MODEL",
-                "qwen3-tts-instruct-flash-realtime".to_string(),
-            ),
-            aliyun_asr_url: env_or(
-                "ALIYUN_ASR_URL",
-                "wss://dashscope.aliyuncs.com/api-ws/v1/realtime".to_string(),
-            ),
-            aliyun_tts_url: env_or(
-                "ALIYUN_TTS_URL",
-                "wss://dashscope.aliyuncs.com/api-ws/v1/realtime".to_string(),
-            ),
-
-            max_concurrent_sessions: env_or("MAX_CONCURRENT_SESSIONS", 50),
-            session_idle_timeout_ms: env_or("SESSION_IDLE_TIMEOUT_MS", 30000),
-
-            asr_sample_rate: env_or("ASR_SAMPLE_RATE", 16000),
-            tts_sample_rate: env_or("TTS_SAMPLE_RATE", 24000),
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Read { path, source } => {
+                write!(f, "failed to read config file {}: {source}", path.display())
+            }
+            Self::Parse { path, source } => {
+                write!(
+                    f,
+                    "failed to parse config file {} as YAML: {source}",
+                    path.display()
+                )
+            }
         }
     }
 }
 
-fn env_or<T: std::str::FromStr + std::fmt::Display>(key: &str, default: T) -> T {
-    std::env::var(key)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or_else(|| {
-            tracing::debug!("Using default for {key}: {default}");
-            default
+impl std::error::Error for ConfigError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Read { source, .. } => Some(source),
+            Self::Parse { source, .. } => Some(source),
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn load() -> Result<Self, ConfigError> {
+        let mut config = match std::env::var_os(CONFIG_PATH_ENV).map(PathBuf::from) {
+            Some(path) => Self::from_yaml_file(path)?,
+            None => Self::from_optional_yaml_file(DEFAULT_CONFIG_PATH)?,
+        };
+        config.apply_runtime_env_overrides();
+        Ok(config)
+    }
+
+    fn from_optional_yaml_file(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        let path = path.as_ref();
+        if path.exists() {
+            Self::from_yaml_file(path)
+        } else {
+            Ok(Self::from(YamlConfig::default()))
+        }
+    }
+
+    pub fn from_yaml_file(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        let path = path.as_ref();
+        let source = fs::read_to_string(path).map_err(|source| ConfigError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::from_yaml_str(&source).map_err(|source| ConfigError::Parse {
+            path: path.to_path_buf(),
+            source,
         })
+    }
+
+    pub fn from_yaml_str(source: &str) -> Result<Self, serde_yaml::Error> {
+        let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+        let yaml_config = if source.trim().is_empty() {
+            YamlConfig::default()
+        } else {
+            serde_yaml::from_str(source)?
+        };
+        Ok(Self::from(yaml_config))
+    }
+
+    fn apply_runtime_env_overrides(&mut self) {
+        if let Ok(value) = std::env::var("RUST_LOG") {
+            if !value.trim().is_empty() {
+                self.log_filter = value;
+            }
+        }
+
+        if let Ok(value) = std::env::var("DASHSCOPE_API_KEY") {
+            if !value.trim().is_empty() {
+                self.dashscope_api_key = value;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct YamlConfig {
+    server: ServerConfig,
+    logging: LoggingConfig,
+    vllm: VllmConfig,
+    aliyun: AliyunConfig,
+    session: SessionConfig,
+    audio: AudioConfig,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ServerConfig {
+    #[serde(default = "default_port")]
+    port: u16,
+    #[serde(default = "default_voice_mode")]
+    voice_mode: String,
+    #[serde(
+        default = "default_allowed_origins",
+        deserialize_with = "deserialize_allowed_origins"
+    )]
+    allowed_origins: Vec<String>,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            port: default_port(),
+            voice_mode: default_voice_mode(),
+            allowed_origins: default_allowed_origins(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct LoggingConfig {
+    #[serde(default = "default_log_level")]
+    level: String,
+    #[serde(default)]
+    filter: Option<String>,
+    #[serde(default)]
+    location: bool,
+    #[serde(
+        default = "default_log_file",
+        deserialize_with = "deserialize_optional_string"
+    )]
+    file: Option<String>,
+    #[serde(default)]
+    rotation: LogRotationYamlConfig,
+    #[serde(default)]
+    retention: LogRetentionYamlConfig,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            level: default_log_level(),
+            filter: None,
+            location: false,
+            file: default_log_file(),
+            rotation: LogRotationYamlConfig::default(),
+            retention: LogRetentionYamlConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct LogRotationYamlConfig {
+    #[serde(default = "default_log_rotation_max_size_mb")]
+    max_size_mb: u64,
+    #[serde(default)]
+    max_files: Option<usize>,
+}
+
+impl Default for LogRotationYamlConfig {
+    fn default() -> Self {
+        Self {
+            max_size_mb: default_log_rotation_max_size_mb(),
+            max_files: None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct LogRetentionYamlConfig {
+    #[serde(default = "default_log_retention_max_age_days")]
+    max_age_days: u64,
+    #[serde(default = "default_log_retention_max_files")]
+    max_files: usize,
+}
+
+impl Default for LogRetentionYamlConfig {
+    fn default() -> Self {
+        Self {
+            max_age_days: default_log_retention_max_age_days(),
+            max_files: default_log_retention_max_files(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct VllmConfig {
+    #[serde(default = "default_vllm_base_url")]
+    base_url: String,
+    #[serde(default = "default_vllm_asr_model")]
+    asr_model: String,
+    #[serde(default = "default_vllm_tts_model")]
+    tts_model: String,
+    #[serde(default = "default_vllm_max_concurrent")]
+    max_concurrent: usize,
+    #[serde(default)]
+    ws_base_url: Option<String>,
+    #[serde(default = "default_vllm_ws_path")]
+    ws_path: String,
+}
+
+impl Default for VllmConfig {
+    fn default() -> Self {
+        Self {
+            base_url: default_vllm_base_url(),
+            asr_model: default_vllm_asr_model(),
+            tts_model: default_vllm_tts_model(),
+            max_concurrent: default_vllm_max_concurrent(),
+            ws_base_url: None,
+            ws_path: default_vllm_ws_path(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct AliyunConfig {
+    #[serde(default)]
+    dashscope_api_key: Option<String>,
+    #[serde(default = "default_aliyun_asr_model")]
+    asr_model: String,
+    #[serde(default = "default_aliyun_tts_model")]
+    tts_model: String,
+    #[serde(default = "default_aliyun_url")]
+    asr_url: String,
+    #[serde(default = "default_aliyun_url")]
+    tts_url: String,
+}
+
+impl Default for AliyunConfig {
+    fn default() -> Self {
+        Self {
+            dashscope_api_key: None,
+            asr_model: default_aliyun_asr_model(),
+            tts_model: default_aliyun_tts_model(),
+            asr_url: default_aliyun_url(),
+            tts_url: default_aliyun_url(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct SessionConfig {
+    #[serde(default = "default_max_concurrent_sessions")]
+    max_concurrent_sessions: usize,
+    #[serde(default = "default_session_idle_timeout_ms")]
+    idle_timeout_ms: u64,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent_sessions: default_max_concurrent_sessions(),
+            idle_timeout_ms: default_session_idle_timeout_ms(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct AudioConfig {
+    #[serde(default = "default_asr_sample_rate")]
+    asr_sample_rate: u32,
+    #[serde(default = "default_tts_sample_rate")]
+    tts_sample_rate: u32,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            asr_sample_rate: default_asr_sample_rate(),
+            tts_sample_rate: default_tts_sample_rate(),
+        }
+    }
+}
+
+fn default_port() -> u16 {
+    9999
+}
+
+fn default_voice_mode() -> String {
+    "vllm".to_string()
+}
+
+fn default_allowed_origins() -> Vec<String> {
+    vec!["http://localhost:3000".to_string()]
+}
+
+fn default_log_level() -> String {
+    "info".to_string()
+}
+
+fn default_log_file() -> Option<String> {
+    None
+}
+
+fn default_log_rotation_max_size_mb() -> u64 {
+    100
+}
+
+fn default_log_retention_max_age_days() -> u64 {
+    7
+}
+
+fn default_log_retention_max_files() -> usize {
+    7
+}
+
+fn default_vllm_base_url() -> String {
+    "http://localhost:8000".to_string()
+}
+
+fn default_vllm_asr_model() -> String {
+    "Qwen/Qwen3-ASR-1.7B".to_string()
+}
+
+fn default_vllm_tts_model() -> String {
+    "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice".to_string()
+}
+
+fn default_vllm_max_concurrent() -> usize {
+    50
+}
+
+fn default_vllm_ws_path() -> String {
+    "/v1/audio/speech/stream".to_string()
+}
+
+fn default_aliyun_asr_model() -> String {
+    "qwen3-asr-flash-realtime".to_string()
+}
+
+fn default_aliyun_tts_model() -> String {
+    "qwen3-tts-instruct-flash-realtime".to_string()
+}
+
+fn default_aliyun_url() -> String {
+    "wss://dashscope.aliyuncs.com/api-ws/v1/realtime".to_string()
+}
+
+fn default_max_concurrent_sessions() -> usize {
+    50
+}
+
+fn default_session_idle_timeout_ms() -> u64 {
+    30000
+}
+
+fn default_asr_sample_rate() -> u32 {
+    16000
+}
+
+fn default_tts_sample_rate() -> u32 {
+    24000
+}
+
+impl From<YamlConfig> for AppConfig {
+    fn from(value: YamlConfig) -> Self {
+        let log_filter = value
+            .logging
+            .filter
+            .filter(|filter| !filter.trim().is_empty())
+            .unwrap_or_else(|| format!("sime_asr_tts={}", value.logging.level));
+
+        Self {
+            port: value.server.port,
+            voice_mode: value.server.voice_mode,
+            allowed_origins: value.server.allowed_origins,
+            log_filter,
+            log_location: value.logging.location,
+            log_file: normalize_optional_string(value.logging.file),
+            log_rotation: LogRotationConfig {
+                max_size_bytes: value
+                    .logging
+                    .rotation
+                    .max_size_mb
+                    .saturating_mul(1024 * 1024),
+            },
+            log_retention: LogRetentionConfig {
+                max_age_days: value.logging.retention.max_age_days,
+                max_files: value
+                    .logging
+                    .rotation
+                    .max_files
+                    .unwrap_or(value.logging.retention.max_files),
+            },
+
+            vllm_base_url: value.vllm.base_url,
+            vllm_asr_model: value.vllm.asr_model,
+            vllm_tts_model: value.vllm.tts_model,
+            vllm_max_concurrent: value.vllm.max_concurrent,
+            vllm_ws_base_url: normalize_optional_string(value.vllm.ws_base_url).unwrap_or_default(),
+            vllm_ws_path: value.vllm.ws_path,
+
+            dashscope_api_key: normalize_optional_string(value.aliyun.dashscope_api_key)
+                .unwrap_or_default(),
+            aliyun_asr_model: value.aliyun.asr_model,
+            aliyun_tts_model: value.aliyun.tts_model,
+            aliyun_asr_url: value.aliyun.asr_url,
+            aliyun_tts_url: value.aliyun.tts_url,
+
+            max_concurrent_sessions: value.session.max_concurrent_sessions,
+            session_idle_timeout_ms: value.session.idle_timeout_ms,
+
+            asr_sample_rate: value.audio.asr_sample_rate,
+            tts_sample_rate: value.audio.tts_sample_rate,
+        }
+    }
+}
+
+fn deserialize_allowed_origins<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Origins {
+        List(Vec<String>),
+        CommaSeparated(String),
+    }
+
+    let origins = Origins::deserialize(deserializer)?;
+    let values = match origins {
+        Origins::List(values) => values,
+        Origins::CommaSeparated(value) => value
+            .split(',')
+            .map(str::trim)
+            .filter(|origin| !origin.is_empty())
+            .map(ToOwned::to_owned)
+            .collect(),
+    };
+    Ok(values)
+}
+
+fn deserialize_optional_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_yaml::Value>::deserialize(deserializer)?;
+    match value {
+        None | Some(serde_yaml::Value::Null) => Ok(None),
+        Some(serde_yaml::Value::Bool(false)) => Ok(None),
+        Some(serde_yaml::Value::Bool(true)) => Err(serde::de::Error::custom(
+            "expected string, null, or false for optional string",
+        )),
+        Some(serde_yaml::Value::Number(value))
+            if value.as_i64() == Some(0) || value.as_u64() == Some(0) =>
+        {
+            Ok(None)
+        }
+        Some(serde_yaml::Value::String(value)) => Ok(normalize_optional_string(Some(value))),
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "expected string, null, false, or 0 for optional string, got {other:?}"
+        ))),
+    }
+}
+
+fn normalize_optional_string(value: Option<String>) -> Option<String> {
+    let value = value?;
+    let value = value.trim();
+    if value.is_empty()
+        || matches!(
+            value.to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "none" | "off"
+        )
+    {
+        None
+    } else {
+        Some(value.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AppConfig;
+    use std::sync::{Mutex, OnceLock};
+
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
+    }
+
+    #[test]
+    fn loads_yaml_config_with_nested_sections() {
+        let config = AppConfig::from_yaml_str(
+            r#"
+server:
+  port: 8080
+  voice_mode: aliyun
+  allowed_origins:
+    - http://localhost:3000
+    - http://127.0.0.1:5173
+logging:
+  level: debug
+  location: true
+  file: false
+vllm:
+  base_url: http://vllm:8000
+  asr_model: asr-model
+  tts_model: tts-model
+  max_concurrent: 7
+  ws_base_url: ws://vllm:8000
+  ws_path: /stream
+aliyun:
+  dashscope_api_key: test-key
+  asr_model: aliyun-asr
+  tts_model: aliyun-tts
+  asr_url: wss://asr.example.test
+  tts_url: wss://tts.example.test
+session:
+  max_concurrent_sessions: 3
+  idle_timeout_ms: 4000
+audio:
+  asr_sample_rate: 8000
+  tts_sample_rate: 22050
+"#,
+        )
+        .expect("parse config");
+
+        assert_eq!(config.port, 8080);
+        assert_eq!(config.voice_mode, "aliyun");
+        assert_eq!(config.allowed_origins.len(), 2);
+        assert_eq!(config.log_filter, "sime_asr_tts=debug");
+        assert!(config.log_location);
+        assert_eq!(config.log_file, None);
+        assert_eq!(config.log_rotation.max_size_bytes, 100 * 1024 * 1024);
+        assert_eq!(config.log_retention.max_age_days, 7);
+        assert_eq!(config.log_retention.max_files, 7);
+        assert_eq!(config.vllm_max_concurrent, 7);
+        assert_eq!(config.vllm_ws_base_url, "ws://vllm:8000");
+        assert_eq!(config.aliyun_asr_url, "wss://asr.example.test");
+        assert_eq!(config.session_idle_timeout_ms, 4000);
+        assert_eq!(config.tts_sample_rate, 22050);
+    }
+
+    #[test]
+    fn empty_yaml_uses_defaults() {
+        let config = AppConfig::from_yaml_str("").expect("parse empty config");
+
+        assert_eq!(config.port, 9999);
+        assert_eq!(config.voice_mode, "vllm");
+        assert_eq!(config.allowed_origins, vec!["http://localhost:3000"]);
+        assert_eq!(config.log_filter, "sime_asr_tts=info");
+        assert_eq!(config.log_file, None);
+        assert_eq!(config.log_rotation.max_size_bytes, 100 * 1024 * 1024);
+        assert_eq!(config.log_retention.max_age_days, 7);
+        assert_eq!(config.log_retention.max_files, 7);
+        assert_eq!(config.vllm_ws_base_url, "");
+        assert_eq!(config.asr_sample_rate, 16000);
+    }
+
+    #[test]
+    fn missing_default_config_uses_builtin_defaults() {
+        let _guard = env_lock();
+        let current_dir = std::env::current_dir().expect("current dir");
+        let dir = std::env::temp_dir().join(format!(
+            "sime-asr-tts-config-default-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir(&dir).expect("create temp dir");
+        std::env::remove_var(super::CONFIG_PATH_ENV);
+        std::env::set_current_dir(&dir).expect("enter temp dir");
+
+        let config = AppConfig::load().expect("load builtin defaults");
+
+        std::env::set_current_dir(current_dir).expect("restore current dir");
+        let _ = std::fs::remove_dir(&dir);
+
+        assert_eq!(config.port, 9999);
+        assert_eq!(config.voice_mode, "vllm");
+        assert_eq!(config.log_file, None);
+    }
+
+    #[test]
+    fn explicit_missing_config_path_returns_read_error() {
+        let _guard = env_lock();
+        let previous = std::env::var_os(super::CONFIG_PATH_ENV);
+        let path = std::env::temp_dir().join(format!(
+            "sime-asr-tts-missing-config-{}.yaml",
+            uuid::Uuid::new_v4()
+        ));
+        std::env::set_var(super::CONFIG_PATH_ENV, &path);
+
+        let result = AppConfig::load();
+
+        if let Some(previous) = previous {
+            std::env::set_var(super::CONFIG_PATH_ENV, previous);
+        } else {
+            std::env::remove_var(super::CONFIG_PATH_ENV);
+        }
+
+        assert!(matches!(result, Err(super::ConfigError::Read { .. })));
+    }
+
+    #[test]
+    fn allowed_origins_accepts_comma_separated_legacy_value() {
+        let config = AppConfig::from_yaml_str(
+            r#"
+server:
+  allowed_origins: http://localhost:3000, http://127.0.0.1:5173
+"#,
+        )
+        .expect("parse config");
+
+        assert_eq!(
+            config.allowed_origins,
+            vec!["http://localhost:3000", "http://127.0.0.1:5173"]
+        );
+    }
+
+    #[test]
+    fn logging_file_accepts_explicit_path_and_disabled_values() {
+        let enabled = AppConfig::from_yaml_str(
+            r#"
+logging:
+  file: logs/service.log
+"#,
+        )
+        .expect("parse config");
+        assert_eq!(enabled.log_file.as_deref(), Some("logs/service.log"));
+
+        for disabled in ["false", "null", "off", "none", "0", "\"\""] {
+            let source = format!(
+                r#"
+logging:
+  file: {disabled}
+"#
+            );
+            let config = AppConfig::from_yaml_str(&source).expect("parse config");
+            assert_eq!(config.log_file, None, "disabled value: {disabled}");
+        }
+    }
+
+    #[test]
+    fn logging_rotation_and_retention_accept_yaml_limits() {
+        let config = AppConfig::from_yaml_str(
+            r#"
+logging:
+  file: logs/service.log
+  rotation:
+    max_size_mb: 12
+  retention:
+    max_age_days: 14
+    max_files: 3
+"#,
+        )
+        .expect("parse config");
+
+        assert_eq!(config.log_file.as_deref(), Some("logs/service.log"));
+        assert_eq!(config.log_rotation.max_size_bytes, 12 * 1024 * 1024);
+        assert_eq!(config.log_retention.max_age_days, 14);
+        assert_eq!(config.log_retention.max_files, 3);
+    }
+
+    #[test]
+    fn logging_rotation_max_files_remains_legacy_alias_for_retention() {
+        let config = AppConfig::from_yaml_str(
+            r#"
+logging:
+  file: logs/service.log
+  rotation:
+    max_size_mb: 12
+    max_files: 3
+"#,
+        )
+        .expect("parse config");
+
+        assert_eq!(config.log_rotation.max_size_bytes, 12 * 1024 * 1024);
+        assert_eq!(config.log_retention.max_age_days, 7);
+        assert_eq!(config.log_retention.max_files, 3);
+    }
+
+    #[test]
+    fn partial_sections_keep_field_defaults() {
+        let config = AppConfig::from_yaml_str(
+            r#"
+server:
+  port: 8081
+vllm:
+  max_concurrent: 2
+"#,
+        )
+        .expect("parse config");
+
+        assert_eq!(config.port, 8081);
+        assert_eq!(config.voice_mode, "vllm");
+        assert_eq!(config.allowed_origins, vec!["http://localhost:3000"]);
+        assert_eq!(config.vllm_max_concurrent, 2);
+        assert_eq!(config.vllm_base_url, "http://localhost:8000");
+        assert_eq!(
+            config.aliyun_tts_url,
+            "wss://dashscope.aliyuncs.com/api-ws/v1/realtime"
+        );
+        assert_eq!(config.session_idle_timeout_ms, 30000);
+    }
 }

@@ -30,6 +30,17 @@ type InterimCallback = Arc<Mutex<Option<Box<dyn Fn(String) + Send + Sync>>>>;
 type ErrorCallback = Arc<Mutex<Option<Box<dyn Fn(ProviderError) + Send + Sync>>>>;
 type ClosedCallback = Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>;
 
+struct ReaderTaskArgs {
+    ws_read: WsRead,
+    final_result: Arc<Mutex<Option<AsrResult>>>,
+    terminal_error: Arc<Mutex<Option<ProviderError>>>,
+    final_notify: Arc<Notify>,
+    interim_cb: InterimCallback,
+    error_cb: ErrorCallback,
+    closed_cb: ClosedCallback,
+    stop_rx: tokio::sync::oneshot::Receiver<()>,
+}
+
 struct Inner {
     ws_write: Option<WsSink>,
     is_ready: bool,
@@ -148,7 +159,7 @@ impl AliyunAsrProvider {
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         inner.stop_tx = Some(stop_tx);
 
-        Self::spawn_reader_task(
+        Self::spawn_reader_task(ReaderTaskArgs {
             ws_read,
             final_result,
             terminal_error,
@@ -157,23 +168,25 @@ impl AliyunAsrProvider {
             error_cb,
             closed_cb,
             stop_rx,
-        );
+        });
 
         tracing::info!("Aliyun ASR WebSocket connected");
         Ok(())
     }
 
     /// 后台消息读取 task：接收 interim/final 结果
-    fn spawn_reader_task(
-        mut ws_read: WsRead,
-        final_result: Arc<Mutex<Option<AsrResult>>>,
-        terminal_error: Arc<Mutex<Option<ProviderError>>>,
-        final_notify: Arc<Notify>,
-        interim_cb: InterimCallback,
-        error_cb: ErrorCallback,
-        closed_cb: ClosedCallback,
-        mut stop_rx: tokio::sync::oneshot::Receiver<()>,
-    ) {
+    fn spawn_reader_task(args: ReaderTaskArgs) {
+        let ReaderTaskArgs {
+            mut ws_read,
+            final_result,
+            terminal_error,
+            final_notify,
+            interim_cb,
+            error_cb,
+            closed_cb,
+            mut stop_rx,
+        } = args;
+
         spawn_logged("aliyun_asr_reader", async move {
             loop {
                 let msg = tokio::select! {
@@ -442,10 +455,28 @@ impl AsrProvider for AliyunAsrProvider {
                 request
                     .headers_mut()
                     .insert("OpenAI-Beta", "realtime=v1".parse().unwrap());
-                tokio::time::timeout(Duration::from_secs(3), connect_async(request))
-                    .await
-                    .map(|result| result.is_ok())
-                    .unwrap_or(false)
+                match tokio::time::timeout(Duration::from_secs(3), connect_async(request)).await {
+                    Ok(Ok((mut ws, _))) => {
+                        match tokio::time::timeout(
+                            Duration::from_secs(1),
+                            ws.send(Message::Close(None)),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => {
+                                tracing::debug!("Aliyun ASR health check close frame failed: {e}")
+                            }
+                            Err(_) => tracing::debug!("Aliyun ASR health check close timed out"),
+                        }
+                        true
+                    }
+                    Ok(Err(e)) => {
+                        tracing::debug!("Aliyun ASR health check connect failed: {e}");
+                        false
+                    }
+                    Err(_) => false,
+                }
             }
             Err(_) => false,
         };
