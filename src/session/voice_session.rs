@@ -434,7 +434,10 @@ impl VoiceSession {
                 cb(&self.session_id, "", true);
             }
         }
-        self.synthesize_many(sentences).await
+        self.synthesize_many(sentences).await?;
+        self.tts_provider.finish_input().await?;
+        self.touch();
+        Ok(())
     }
 
     fn take_ready_sentences(&mut self) -> Vec<(String, u32)> {
@@ -484,13 +487,27 @@ impl VoiceSession {
 
     async fn synthesize_many(&mut self, sentences: Vec<(String, u32)>) -> ProviderResult<()> {
         for (text, sentence_id) in sentences {
-            self.synthesize(&text, sentence_id).await?;
+            self.synthesize_sentence(&text, sentence_id).await?;
         }
         Ok(())
     }
 
     pub async fn synthesize(&mut self, text: &str, sentence_id: u32) -> ProviderResult<()> {
+        self.synthesize_sentence(text, sentence_id).await?;
+        self.tts_provider.finish_input().await?;
+        self.touch();
+        Ok(())
+    }
+
+    async fn synthesize_sentence(&mut self, text: &str, sentence_id: u32) -> ProviderResult<()> {
         let clean = sanitize_text_for_tts(text);
+        tracing::debug!(
+            "[{}] TTS synthesize sentence {}: raw={:?} clean={:?}",
+            self.session_id,
+            sentence_id,
+            text,
+            clean
+        );
         if clean.is_empty() {
             return Ok(());
         }
@@ -696,6 +713,7 @@ mod tests {
     #[derive(Default)]
     struct FakeTtsProvider {
         stop_count: AtomicUsize,
+        finish_count: AtomicUsize,
         fail_start: AtomicBool,
         started: Mutex<Vec<(u32, String)>>,
     }
@@ -722,6 +740,11 @@ mod tests {
         }
 
         async fn end_sentence(&self) -> ProviderResult<()> {
+            Ok(())
+        }
+
+        async fn finish_input(&self) -> ProviderResult<()> {
+            self.finish_count.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
 
@@ -784,10 +807,35 @@ mod tests {
             .expect("speak text");
 
         assert_eq!(tts.stop_count.load(Ordering::SeqCst), 1);
+        assert_eq!(tts.finish_count.load(Ordering::SeqCst), 1);
         let started = tts.started.lock().await;
         assert_eq!(started.len(), 1);
         assert_eq!(started[0].0, 0);
         assert!(started[0].1.contains("测试句子"));
+    }
+
+    #[tokio::test]
+    async fn synthesize_single_sentence_finishes_tts_input() {
+        let tts = Arc::new(FakeTtsProvider::default());
+        let mut session = VoiceSession::new(
+            "s1".to_string(),
+            start_options(),
+            Arc::new(FakeAsrProvider),
+            tts.clone(),
+            16000,
+            24000,
+        )
+        .await;
+
+        session
+            .synthesize("这是一个足够长的单句测试，用于触发语音合成。", 7)
+            .await
+            .expect("synthesize");
+
+        assert_eq!(tts.finish_count.load(Ordering::SeqCst), 1);
+        let started = tts.started.lock().await;
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0].0, 7);
     }
 
     #[tokio::test]

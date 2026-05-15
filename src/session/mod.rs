@@ -9,12 +9,21 @@ pub use voice_session::VoiceSession;
 
 use crate::socket::AudioChunkEvent;
 use dashmap::DashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::providers::ProviderFactory;
 use crate::task::spawn_logged;
 use socketioxide::socket::Sid;
+
+const SESSION_CREATE_LOCK_SHARDS: usize = 64;
+
+struct SessionCreateGuards {
+    _first: OwnedMutexGuard<()>,
+    _second: Option<OwnedMutexGuard<()>>,
+}
 
 fn parse_socket_id(socket_id: &str) -> Option<Sid> {
     match socket_id.parse() {
@@ -26,10 +35,29 @@ fn parse_socket_id(socket_id: &str) -> Option<Sid> {
     }
 }
 
+fn create_lock_indexes(session_id: &str, socket_id: &str) -> (usize, Option<usize>) {
+    let session_index = shard_index(&("session", session_id));
+    let socket_index = shard_index(&("socket", socket_id));
+    if session_index == socket_index {
+        (session_index, None)
+    } else if session_index < socket_index {
+        (session_index, Some(socket_index))
+    } else {
+        (socket_index, Some(session_index))
+    }
+}
+
+fn shard_index<T: Hash>(value: &T) -> usize {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    (hasher.finish() as usize) % SESSION_CREATE_LOCK_SHARDS
+}
+
 /// Session 管理器：管理所有活跃的语音会话
 pub struct SessionManager {
     sessions: DashMap<String, Arc<Mutex<VoiceSession>>>,
     socket_sessions: DashMap<String, String>,
+    create_locks: Vec<Arc<Mutex<()>>>,
     max_concurrent: usize,
     idle_timeout_ms: u64,
     factory: Arc<ProviderFactory>,
@@ -46,6 +74,9 @@ impl SessionManager {
         Self {
             sessions: DashMap::new(),
             socket_sessions: DashMap::new(),
+            create_locks: (0..SESSION_CREATE_LOCK_SHARDS)
+                .map(|_| Arc::new(Mutex::new(())))
+                .collect(),
             max_concurrent,
             idle_timeout_ms,
             factory,
@@ -66,15 +97,12 @@ impl SessionManager {
             )));
         }
 
-        if self.sessions.len() >= self.max_concurrent {
-            return Err(crate::error::AppError::SessionLimitReached(
-                self.max_concurrent,
-            ));
-        }
-
-        if self.sessions.contains_key(session_id) {
-            tracing::warn!("[{session_id}] Session exists, destroying old one");
-            self.destroy_session(session_id).await;
+        let _create_guard = self.acquire_create_lock(session_id, socket_id).await;
+        if let Some(session) = self
+            .prepare_create_session_slot(session_id, socket_id)
+            .await?
+        {
+            return Ok(session);
         }
 
         // 创建 per-session ASR + TTS provider
@@ -492,6 +520,63 @@ impl SessionManager {
         Ok(session)
     }
 
+    async fn prepare_create_session_slot(
+        &self,
+        session_id: &str,
+        socket_id: &str,
+    ) -> Result<Option<Arc<Mutex<VoiceSession>>>, crate::error::AppError> {
+        // Caller must hold the keyed create lock for this socket/session pair. The destroy calls
+        // below intentionally do not acquire create locks again.
+        if let Some(existing_session_id) = self
+            .socket_sessions
+            .get(socket_id)
+            .map(|entry| entry.value().clone())
+        {
+            if existing_session_id == session_id {
+                if let Some(session) = self.sessions.get(session_id) {
+                    tracing::info!("[{session_id}] Session already exists, reusing");
+                    return Ok(Some(session.clone()));
+                }
+                // Session id in socket_sessions but not in sessions (orphaned), clean up.
+                tracing::warn!("[{session_id}] Orphaned socket_session mapping, cleaning up");
+                self.socket_sessions.remove(socket_id);
+            } else {
+                tracing::warn!(
+                    "[{existing_session_id}] Socket already has session, destroying old one before creating [{session_id}]"
+                );
+                self.destroy_session(&existing_session_id).await;
+            }
+        }
+
+        if self.sessions.contains_key(session_id) {
+            tracing::warn!(
+                "[{session_id}] Session id already exists for another socket, destroying old one"
+            );
+            self.destroy_session(session_id).await;
+        }
+
+        if self.sessions.len() >= self.max_concurrent {
+            return Err(crate::error::AppError::SessionLimitReached(
+                self.max_concurrent,
+            ));
+        }
+
+        Ok(None)
+    }
+
+    async fn acquire_create_lock(&self, session_id: &str, socket_id: &str) -> SessionCreateGuards {
+        let (first_index, second_index) = create_lock_indexes(session_id, socket_id);
+        let first = self.create_locks[first_index].clone().lock_owned().await;
+        let second = match second_index {
+            Some(index) => Some(self.create_locks[index].clone().lock_owned().await),
+            None => None,
+        };
+        SessionCreateGuards {
+            _first: first,
+            _second: second,
+        }
+    }
+
     pub fn get_session(&self, session_id: &str) -> Option<Arc<Mutex<VoiceSession>>> {
         self.sessions.get(session_id).map(|s| s.clone())
     }
@@ -558,5 +643,252 @@ impl SessionManager {
         for id in ids {
             self.destroy_session(&id).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppConfig;
+    use crate::providers::ProviderFactory;
+    use crate::providers::{
+        AsrProvider, AsrResult, ProviderResult, ProviderState, TtsProvider, TtsSessionConfig,
+    };
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Barrier;
+
+    struct FakeAsrProvider;
+
+    #[async_trait]
+    impl AsrProvider for FakeAsrProvider {
+        async fn init(&self) -> ProviderResult<()> {
+            Ok(())
+        }
+
+        async fn recognize(&self, _audio: &[u8], _session_id: &str) -> ProviderResult<AsrResult> {
+            Ok(AsrResult {
+                text: String::new(),
+                language: Some("zh".to_string()),
+                emotion: None,
+            })
+        }
+
+        async fn start_session(&self, _session_id: &str) -> ProviderResult<()> {
+            Ok(())
+        }
+
+        async fn send_audio(&self, _audio: Bytes) -> ProviderResult<()> {
+            Ok(())
+        }
+
+        async fn end_session(&self) -> ProviderResult<AsrResult> {
+            self.recognize(&[], "test").await
+        }
+
+        async fn cancel_session(&self) -> ProviderResult<()> {
+            Ok(())
+        }
+
+        async fn health_check(&self) -> (bool, Option<u64>) {
+            (true, Some(0))
+        }
+
+        async fn state(&self) -> ProviderState {
+            ProviderState::Ready
+        }
+
+        async fn destroy(&self) -> ProviderResult<()> {
+            Ok(())
+        }
+    }
+
+    struct FakeTtsProvider;
+
+    #[async_trait]
+    impl TtsProvider for FakeTtsProvider {
+        async fn init(&self) -> ProviderResult<()> {
+            Ok(())
+        }
+
+        async fn configure(&self, _config: &TtsSessionConfig) -> ProviderResult<()> {
+            Ok(())
+        }
+
+        async fn start_sentence(&self, _sentence_id: u32, _text: &str) -> ProviderResult<()> {
+            Ok(())
+        }
+
+        async fn end_sentence(&self) -> ProviderResult<()> {
+            Ok(())
+        }
+
+        async fn stop(&self) -> ProviderResult<()> {
+            Ok(())
+        }
+
+        async fn health_check(&self) -> (bool, Option<u64>) {
+            (true, Some(0))
+        }
+
+        async fn state(&self) -> ProviderState {
+            ProviderState::Ready
+        }
+
+        async fn destroy(&self) -> ProviderResult<()> {
+            Ok(())
+        }
+    }
+
+    fn test_manager() -> Arc<SessionManager> {
+        let config = AppConfig::from_yaml_str("").expect("default config");
+        let factory = Arc::new(ProviderFactory::new(&config));
+        let (_layer, io) = socketioxide::SocketIo::new_layer();
+        Arc::new(SessionManager::new(20, 30_000, factory, io))
+    }
+
+    fn start_options() -> StartSessionOptions {
+        StartSessionOptions {
+            user_id: "u1".to_string(),
+            voice: "vivian".to_string(),
+            instructions: None,
+            language: "Auto".to_string(),
+            task_type: None,
+            ref_audio: None,
+            ref_text: None,
+        }
+    }
+
+    async fn fake_session(session_id: &str) -> Arc<Mutex<VoiceSession>> {
+        Arc::new(Mutex::new(
+            VoiceSession::new(
+                session_id.to_string(),
+                start_options(),
+                Arc::new(FakeAsrProvider),
+                Arc::new(FakeTtsProvider),
+                16000,
+                24000,
+            )
+            .await,
+        ))
+    }
+
+    async fn enter_create_critical_section(
+        manager: Arc<SessionManager>,
+        session_id: String,
+        socket_id: String,
+        barrier: Arc<Barrier>,
+        active: Arc<AtomicUsize>,
+        max_active: Arc<AtomicUsize>,
+    ) {
+        barrier.wait().await;
+        let _guard = manager.acquire_create_lock(&session_id, &socket_id).await;
+        let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+        max_active.fetch_max(current, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        active.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    #[tokio::test]
+    async fn prepare_create_session_slot_reuses_same_socket_session() {
+        let manager = test_manager();
+        let session = fake_session("session-a").await;
+        manager
+            .sessions
+            .insert("session-a".to_string(), session.clone());
+        manager
+            .socket_sessions
+            .insert("socket-a".to_string(), "session-a".to_string());
+
+        let reused = manager
+            .prepare_create_session_slot("session-a", "socket-a")
+            .await
+            .expect("prepare slot")
+            .expect("existing session should be reused");
+
+        assert!(Arc::ptr_eq(&reused, &session));
+        assert!(manager.has_session("session-a"));
+        assert_eq!(manager.active_count(), 1);
+        assert_eq!(
+            manager
+                .socket_sessions
+                .get("socket-a")
+                .map(|entry| entry.value().clone()),
+            Some("session-a".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_create_session_slot_removes_target_session_owned_by_other_socket() {
+        let manager = test_manager();
+        manager
+            .sessions
+            .insert("session-a".to_string(), fake_session("session-a").await);
+        manager
+            .socket_sessions
+            .insert("socket-old".to_string(), "session-a".to_string());
+
+        let result = manager
+            .prepare_create_session_slot("session-a", "socket-new")
+            .await
+            .expect("prepare slot");
+
+        assert!(result.is_none());
+        assert!(!manager.has_session("session-a"));
+        assert!(manager.socket_sessions.get("socket-old").is_none());
+        assert_eq!(manager.active_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn create_lock_serializes_same_socket_id() {
+        let manager = test_manager();
+        let barrier = Arc::new(Barrier::new(4));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+
+        for index in 0..4 {
+            tasks.push(tokio::spawn(enter_create_critical_section(
+                manager.clone(),
+                format!("session-{index}"),
+                "socket-a".to_string(),
+                barrier.clone(),
+                active.clone(),
+                max_active.clone(),
+            )));
+        }
+
+        for task in tasks {
+            task.await.expect("create task should not panic");
+        }
+
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn create_lock_serializes_same_session_id() {
+        let manager = test_manager();
+        let barrier = Arc::new(Barrier::new(4));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+
+        for index in 0..4 {
+            tasks.push(tokio::spawn(enter_create_critical_section(
+                manager.clone(),
+                "session-a".to_string(),
+                format!("socket-{index}"),
+                barrier.clone(),
+                active.clone(),
+                max_active.clone(),
+            )));
+        }
+
+        for task in tasks {
+            task.await.expect("create task should not panic");
+        }
+
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
     }
 }

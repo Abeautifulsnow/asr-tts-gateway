@@ -1,8 +1,8 @@
 /// 阿里云 TTS Provider
 /// 连接 wss://dashscope.aliyuncs.com/api-ws/v1/realtime (commit 模式)
 ///
-/// 批量发送策略：首句延迟 50ms，后续 150ms，积累多句后一次性 commit，
-/// 与 Node.js 版保持一致的语气连贯性
+/// 发送策略：首句延迟 50ms，后续 150ms，每次提交一个 sentence 以保持 sentenceId 准确；
+/// 输入结束后发送 session.finish，让 DashScope 主动结束 realtime session。
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,6 +32,14 @@ struct PendingSentence {
     is_last_fragment: bool,
 }
 
+struct ConnectSnapshot {
+    request_id: u32,
+    config_generation: u64,
+    voice: String,
+    instructions: String,
+    sample_rate: u32,
+}
+
 struct Inner {
     ws: Option<WsSink>,
     is_ready: bool,
@@ -39,12 +47,15 @@ struct Inner {
     current_voice: String,
     current_instructions: String,
     sample_rate: u32,
+    config_generation: u64,
     active_sentence_id: Option<u32>,
     active_sentence_is_last_fragment: bool,
     active_sentence_done_emitted: bool,
     sentence_queue: Vec<PendingSentence>,
     current_batch: Vec<u32>,
     is_first_batch: bool,
+    finish_requested: bool,
+    finish_sent: bool,
     batch_timer: Option<tokio::task::JoinHandle<()>>,
     current_request_id: u32,
     active_timer_request_id: Option<u32>,
@@ -64,6 +75,7 @@ pub struct AliyunTtsProvider {
 
 const BATCH_DELAY_FIRST_MS: u64 = 50;
 const BATCH_DELAY_FOLLOW_MS: u64 = 150;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl AliyunTtsProvider {
     pub fn new(config: &AppConfig) -> Self {
@@ -78,12 +90,15 @@ impl AliyunTtsProvider {
                 current_voice: "Cherry".to_string(),
                 current_instructions: String::new(),
                 sample_rate: 24000,
+                config_generation: 0,
                 active_sentence_id: None,
                 active_sentence_is_last_fragment: false,
                 active_sentence_done_emitted: false,
                 sentence_queue: Vec::new(),
                 current_batch: Vec::new(),
                 is_first_batch: true,
+                finish_requested: false,
+                finish_sent: false,
                 batch_timer: None,
                 current_request_id: 0,
                 active_timer_request_id: None,
@@ -158,8 +173,106 @@ impl AliyunTtsProvider {
         Ok(())
     }
 
+    async fn connect_current_request(
+        inner: &Arc<Mutex<Inner>>,
+        base_url: &str,
+        api_key: &str,
+        model: &str,
+    ) -> ProviderResult<bool> {
+        let snapshot = {
+            let guard = inner.lock().await;
+            if guard.is_ready && guard.ws.is_some() {
+                return Ok(true);
+            }
+            ConnectSnapshot {
+                request_id: guard.current_request_id,
+                config_generation: guard.config_generation,
+                voice: guard.current_voice.clone(),
+                instructions: guard.current_instructions.clone(),
+                sample_rate: guard.sample_rate,
+            }
+        };
+
+        let url = format!("{base_url}?model={model}");
+        let mut request = url
+            .into_client_request()
+            .map_err(|e| ProviderError::config(e.to_string()))?;
+        request.headers_mut().insert(
+            "Authorization",
+            format!("Bearer {api_key}").parse().unwrap(),
+        );
+
+        let (ws, _) = match tokio::time::timeout(CONNECT_TIMEOUT, connect_async(request)).await {
+            Ok(Ok(ws)) => ws,
+            Ok(Err(e)) => {
+                return Err(ProviderError::connect(format!("TTS connect failed: {e}")));
+            }
+            Err(_) => return Err(ProviderError::timeout("Aliyun TTS connect timed out")),
+        };
+        let (mut ws_write, ws_read) = ws.split();
+
+        let config = serde_json::json!({
+            "type": "session.update",
+            "session": {
+                "mode": "commit",
+                "voice": snapshot.voice,
+                "response_format": "pcm",
+                "sample_rate": snapshot.sample_rate,
+                "instructions": if snapshot.instructions.is_empty() { None } else { Some(snapshot.instructions.as_str()) }
+            }
+        });
+        ws_write
+            .send(Message::Text(config.to_string().into()))
+            .await
+            .map_err(|e| ProviderError::send(e.to_string()))?;
+
+        let mut guard = inner.lock().await;
+        if guard.current_request_id != snapshot.request_id {
+            drop(guard);
+            Self::close_discarded_connection(ws_write, "request changed").await;
+            return Ok(false);
+        }
+        if guard.config_generation != snapshot.config_generation
+            || guard.current_voice != snapshot.voice
+            || guard.current_instructions != snapshot.instructions
+            || guard.sample_rate != snapshot.sample_rate
+        {
+            drop(guard);
+            Self::close_discarded_connection(ws_write, "configuration changed").await;
+            return Ok(false);
+        }
+        if guard.is_ready && guard.ws.is_some() {
+            drop(guard);
+            Self::close_discarded_connection(ws_write, "connection already established").await;
+            return Ok(true);
+        }
+        guard.ws = Some(ws_write);
+        guard.is_ready = true;
+        tracing::info!("Aliyun TTS WebSocket connected");
+        Self::spawn_message_loop(inner.clone(), ws_read, snapshot.request_id);
+        Ok(true)
+    }
+
+    async fn close_discarded_connection(mut ws: WsSink, reason: &'static str) {
+        tracing::debug!("Discarding Aliyun TTS WebSocket after connect: {reason}");
+        match tokio::time::timeout(Duration::from_secs(1), ws.send(Message::Close(None))).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::debug!("Aliyun TTS discarded WebSocket close failed: {e}"),
+            Err(_) => tracing::debug!("Aliyun TTS discarded WebSocket close timed out"),
+        }
+    }
+
     async fn flush_batch(inner: &Arc<Mutex<Inner>>) -> ProviderResult<()> {
         let mut guard = inner.lock().await;
+        if guard.finish_sent {
+            if !guard.sentence_queue.is_empty() {
+                tracing::warn!(
+                    "Aliyun TTS flush skipped after session.finish with {} queued sentences",
+                    guard.sentence_queue.len()
+                );
+            }
+            return Ok(());
+        }
         if guard.ws.is_none() || !guard.is_ready || guard.is_sending {
             return Ok(());
         }
@@ -188,10 +301,53 @@ impl AliyunTtsProvider {
             ws.send(Message::Text(commit.to_string().into()))
                 .await
                 .map_err(|e| ProviderError::send(e.to_string()))?;
-            tracing::debug!("Committed TTS sentence {}", sentence.sentence_id);
+            tracing::debug!(
+                "Committed TTS sentence {}: {:?}",
+                sentence.sentence_id,
+                sentence.text
+            );
         }
 
         Ok(())
+    }
+
+    async fn send_session_finish_locked(guard: &mut Inner) -> ProviderResult<bool> {
+        if guard.finish_sent || guard.ws.is_none() || !guard.is_ready {
+            return Ok(false);
+        }
+
+        let msg = serde_json::json!({ "type": "session.finish" });
+        if let Some(ws) = guard.ws.as_mut() {
+            ws.send(Message::Text(msg.to_string().into()))
+                .await
+                .map_err(|e| ProviderError::send(e.to_string()))?;
+        }
+        guard.finish_requested = false;
+        guard.finish_sent = true;
+        guard.active_timer_request_id = None;
+        guard.is_first_batch = true;
+        tracing::debug!("Sent Aliyun TTS session.finish");
+        Ok(true)
+    }
+
+    fn clear_active_sentence(guard: &mut Inner) {
+        guard.active_sentence_id = None;
+        guard.active_sentence_is_last_fragment = false;
+        guard.active_sentence_done_emitted = false;
+    }
+
+    fn reset_connection_state(guard: &mut Inner, clear_queue: bool) {
+        guard.ws = None;
+        guard.is_ready = false;
+        guard.is_sending = false;
+        Self::clear_active_sentence(guard);
+        if clear_queue {
+            guard.sentence_queue.clear();
+            guard.current_batch.clear();
+        }
+        guard.finish_requested = false;
+        guard.finish_sent = false;
+        guard.active_timer_request_id = None;
     }
 
     /// 启动批量发送定时器（延迟后一次性 commit）
@@ -316,14 +472,27 @@ impl AliyunTtsProvider {
                                     }
                                 }
                                 guard.is_sending = false;
-                                guard.active_sentence_id = None;
-                                guard.active_sentence_is_last_fragment = false;
-                                guard.active_sentence_done_emitted = false;
+                                Self::clear_active_sentence(&mut guard);
                                 guard.current_batch.clear();
                                 // 如果还有排队的句子，立即 flush
                                 if !guard.sentence_queue.is_empty() {
                                     drop(guard);
                                     let _ = Self::flush_batch(&inner).await;
+                                } else if guard.finish_requested {
+                                    if let Err(e) =
+                                        Self::send_session_finish_locked(&mut guard).await
+                                    {
+                                        tracing::error!("Aliyun TTS session.finish failed: {e}");
+                                        Self::reset_connection_state(&mut guard, true);
+                                        for cb in &guard.error_handlers {
+                                            cb(e.clone());
+                                        }
+                                        for cb in &guard.session_done_handlers {
+                                            cb();
+                                        }
+                                        guard.current_request_id += 1;
+                                        break;
+                                    }
                                 }
                             }
                             "session.finished" => {
@@ -331,15 +500,11 @@ impl AliyunTtsProvider {
                                 if guard.current_request_id != conn_id {
                                     break;
                                 }
-                                guard.is_sending = false;
-                                guard.is_ready = false;
-                                guard.ws = None;
-                                guard.active_sentence_id = None;
-                                guard.active_sentence_is_last_fragment = false;
-                                guard.active_sentence_done_emitted = false;
+                                Self::reset_connection_state(&mut guard, true);
                                 for cb in &guard.session_done_handlers {
                                     cb();
                                 }
+                                guard.current_request_id += 1;
                             }
                             "error" => {
                                 let msg = event["error"]["message"]
@@ -350,16 +515,20 @@ impl AliyunTtsProvider {
                                 if guard.current_request_id != conn_id {
                                     break;
                                 }
-                                guard.is_sending = false;
-                                guard.ws = None;
-                                guard.is_ready = false;
-                                guard.active_sentence_id = None;
-                                guard.active_sentence_is_last_fragment = false;
-                                guard.active_sentence_done_emitted = false;
-                                let err = ProviderError::external(msg.to_string());
+                                Self::reset_connection_state(&mut guard, true);
+                                let err = if msg.to_ascii_lowercase().contains("timeout") {
+                                    ProviderError::timeout(msg.to_string())
+                                } else {
+                                    ProviderError::external(msg.to_string())
+                                };
                                 for cb in &guard.error_handlers {
                                     cb(err.clone());
                                 }
+                                for cb in &guard.session_done_handlers {
+                                    cb();
+                                }
+                                guard.current_request_id += 1;
+                                break;
                             }
                             _ => {}
                         }
@@ -378,12 +547,7 @@ impl AliyunTtsProvider {
                         tracing::debug!("Aliyun TTS WebSocket closed");
                         let mut guard = inner.lock().await;
                         if guard.current_request_id == conn_id {
-                            guard.ws = None;
-                            guard.is_ready = false;
-                            guard.is_sending = false;
-                            guard.active_sentence_id = None;
-                            guard.active_sentence_is_last_fragment = false;
-                            guard.active_sentence_done_emitted = false;
+                            Self::reset_connection_state(&mut guard, false);
                         }
                         break;
                     }
@@ -391,15 +555,13 @@ impl AliyunTtsProvider {
                         tracing::error!("Aliyun TTS WS error: {e}");
                         let mut guard = inner.lock().await;
                         if guard.current_request_id == conn_id {
-                            guard.ws = None;
-                            guard.is_ready = false;
-                            guard.is_sending = false;
-                            guard.active_sentence_id = None;
-                            guard.active_sentence_is_last_fragment = false;
-                            guard.active_sentence_done_emitted = false;
+                            Self::reset_connection_state(&mut guard, false);
                             let err = ProviderError::receive(format!("Aliyun TTS WS error: {e}"));
                             for cb in &guard.error_handlers {
                                 cb(err.clone());
+                            }
+                            for cb in &guard.session_done_handlers {
+                                cb();
                             }
                         }
                         break;
@@ -442,15 +604,13 @@ impl TtsProvider for AliyunTtsProvider {
         guard.current_voice = voice;
         guard.current_instructions = instructions;
         guard.sample_rate = sample_rate;
-        if changed && guard.ws.is_some() {
-            tracing::debug!("TTS config changed, closing TTS connection");
-            guard.current_request_id += 1;
-            guard.ws = None;
-            guard.is_ready = false;
-            guard.is_sending = false;
-            guard.active_sentence_id = None;
-            guard.active_sentence_is_last_fragment = false;
-            guard.active_sentence_done_emitted = false;
+        if changed {
+            guard.config_generation = guard.config_generation.wrapping_add(1);
+            if guard.ws.is_some() {
+                tracing::debug!("TTS config changed, closing TTS connection");
+                guard.current_request_id += 1;
+                Self::reset_connection_state(&mut guard, false);
+            }
         }
         Ok(())
     }
@@ -467,6 +627,11 @@ impl TtsProvider for AliyunTtsProvider {
 
         let request_id = {
             let mut guard = inner.lock().await;
+            if guard.finish_sent {
+                guard.current_request_id += 1;
+                Self::reset_connection_state(&mut guard, false);
+            }
+            guard.finish_requested = false;
             // 仅在 TTS 完全空闲（无活跃连接、无发送中、无排队）时递增 request_id，
             // 使得同一批次的多个 fragment 共享同一 request_id，
             // 避免 batch flush 定时器因 request_id 不匹配而提前退出。
@@ -512,6 +677,64 @@ impl TtsProvider for AliyunTtsProvider {
         Ok(())
     }
 
+    async fn finish_input(&self) -> ProviderResult<()> {
+        let needs_connect = {
+            let mut guard = self.inner.lock().await;
+            if let Some(timer) = guard.batch_timer.take() {
+                timer.abort();
+            }
+            guard.active_timer_request_id = None;
+
+            let has_work = guard.is_sending || !guard.sentence_queue.is_empty();
+            if !has_work && guard.ws.is_none() {
+                guard.finish_requested = false;
+                guard.finish_sent = false;
+                return Ok(());
+            }
+
+            guard.finish_requested = true;
+            has_work && (guard.ws.is_none() || !guard.is_ready)
+        };
+
+        if needs_connect
+            && !Self::connect_current_request(
+                &self.inner,
+                &self.base_url,
+                &self.api_key,
+                &self.model,
+            )
+            .await?
+        {
+            return Ok(());
+        }
+
+        let should_flush = {
+            let mut guard = self.inner.lock().await;
+            if guard.finish_sent {
+                return Ok(());
+            }
+            if !guard.finish_requested {
+                return Ok(());
+            }
+            if guard.ws.is_none() || !guard.is_ready {
+                return Ok(());
+            }
+            if !guard.is_sending && !guard.sentence_queue.is_empty() {
+                true
+            } else {
+                if !guard.is_sending && guard.sentence_queue.is_empty() {
+                    Self::send_session_finish_locked(&mut guard).await?;
+                }
+                false
+            }
+        };
+
+        if should_flush {
+            Self::flush_batch(&self.inner).await?;
+        }
+        Ok(())
+    }
+
     async fn on_audio_chunk(
         &self,
         callback: Box<dyn Fn(Bytes, u32) + Send + Sync>,
@@ -553,16 +776,15 @@ impl TtsProvider for AliyunTtsProvider {
         guard.active_timer_request_id = None;
         guard.sentence_queue.clear();
         guard.current_batch.clear();
-        guard.active_sentence_id = None;
-        guard.active_sentence_is_last_fragment = false;
-        guard.active_sentence_done_emitted = false;
+        Self::clear_active_sentence(&mut guard);
         guard.is_sending = false;
         guard.is_first_batch = true;
+        guard.finish_requested = false;
+        guard.finish_sent = false;
         guard.current_request_id += 1;
         if guard.ws.is_some() {
             tracing::debug!("Stop: closing TTS WebSocket");
-            guard.ws = None;
-            guard.is_ready = false;
+            Self::reset_connection_state(&mut guard, false);
         }
         // 触发 session_done 回调，确保 VoiceSession 状态回到 idle
         for cb in &guard.session_done_handlers {
@@ -632,14 +854,9 @@ impl TtsProvider for AliyunTtsProvider {
             timer.abort();
         }
         guard.active_timer_request_id = None;
-        guard.ws = None;
-        guard.is_ready = false;
-        guard.is_sending = false;
         guard.sentence_queue.clear();
         guard.current_batch.clear();
-        guard.active_sentence_id = None;
-        guard.active_sentence_is_last_fragment = false;
-        guard.active_sentence_done_emitted = false;
+        Self::reset_connection_state(&mut guard, false);
         guard.current_request_id += 1;
         tracing::info!("AliyunTtsProvider destroyed");
         Ok(())

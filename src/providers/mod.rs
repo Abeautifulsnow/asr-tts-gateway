@@ -209,6 +209,9 @@ pub trait TtsProvider: Send + Sync {
     async fn configure(&self, config: &TtsSessionConfig) -> ProviderResult<()>;
     async fn start_sentence(&self, sentence_id: u32, text: &str) -> ProviderResult<()>;
     async fn end_sentence(&self) -> ProviderResult<()>;
+    async fn finish_input(&self) -> ProviderResult<()> {
+        Ok(())
+    }
     async fn on_audio_chunk(
         &self,
         _callback: Box<dyn Fn(Bytes, u32) + Send + Sync>,

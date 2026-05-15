@@ -3,7 +3,7 @@
 ///
 /// 设计要点（与原 TS 版一致）：
 /// - 持久 WebSocket 连接：逐句发送 input.text，不在每句后发 input.done
-/// - input.done 仅在 stop() 时发送，使整轮对话在同一 TTS session 内完成
+/// - finish_input() 在整轮文本结束时发送 input.done，stop() 用于取消当前轮
 /// - 通过 sentence_id_map 将 vLLM 的 sentence_index 映射回调用方的 sentenceId
 /// - 延迟批量提交：首句 50ms 窗口，后续 150ms，保证语气一致性
 use std::sync::Arc;
@@ -69,6 +69,7 @@ pub struct VllmTtsProvider {
     base_url: String,
     model: String,
     inner: Arc<Mutex<Inner>>,
+    operation_lock: Arc<Mutex<()>>,
     limit: Arc<Semaphore>,
 }
 
@@ -132,6 +133,7 @@ impl VllmTtsProvider {
                 session_done_handlers: Vec::new(),
                 error_handlers: Vec::new(),
             })),
+            operation_lock: Arc::new(Mutex::new(())),
             limit,
         }
     }
@@ -403,6 +405,8 @@ impl VllmTtsProvider {
                 }
                 guard.ws = None;
                 guard.is_connected = false;
+                guard.input_done_sent = false;
+                guard.current_request_id += 1;
             }
             "error" => {
                 let msg = event["error"].as_str().unwrap_or("Unknown vLLM TTS error");
@@ -437,6 +441,7 @@ impl TtsProvider for VllmTtsProvider {
     }
 
     async fn configure(&self, config: &TtsSessionConfig) -> ProviderResult<()> {
+        let _operation_guard = self.operation_lock.lock().await;
         let voice = config.voice.clone();
         let instructions = config.instructions.clone().unwrap_or_default();
         let task_type = config
@@ -469,6 +474,7 @@ impl TtsProvider for VllmTtsProvider {
     }
 
     async fn start_sentence(&self, sentence_id: u32, text: &str) -> ProviderResult<()> {
+        let _operation_guard = self.operation_lock.lock().await;
         {
             let mut guard = self.inner.lock().await;
             if guard.active_permit.is_none() {
@@ -487,13 +493,15 @@ impl TtsProvider for VllmTtsProvider {
 
         // 如果之前发过 input.done，需要重连
         {
-            let guard = self.inner.lock().await;
+            let mut guard = self.inner.lock().await;
             if guard.input_done_sent {
-                drop(guard);
-                let mut guard = self.inner.lock().await;
+                guard.current_request_id += 1;
                 guard.ws = None;
                 guard.is_connected = false;
                 guard.input_done_sent = false;
+                guard.sentence_id_map.clear();
+                guard.sentence_done_map.clear();
+                guard.current_sentence_index = 0;
             }
         }
 
@@ -528,8 +536,10 @@ impl TtsProvider for VllmTtsProvider {
             BATCH_DELAY_FOLLOW_MS
         };
         let flush_inner = self.inner.clone();
+        let operation_lock = self.operation_lock.clone();
         guard.batch_timer = Some(spawn_logged("vllm_tts_batch_flush", async move {
             tokio::time::sleep(tokio::time::Duration::from_millis(delay)).await;
+            let _operation_guard = operation_lock.lock().await;
             if let Err(e) = Self::flush_pending(&flush_inner).await {
                 tracing::error!("vLLM TTS flush failed: {e}");
                 Self::emit_error(&flush_inner, e).await;
@@ -540,6 +550,59 @@ impl TtsProvider for VllmTtsProvider {
 
     async fn end_sentence(&self) -> ProviderResult<()> {
         // 批量模式下由定时器触发统一发送，此处无需操作
+        Ok(())
+    }
+
+    async fn finish_input(&self) -> ProviderResult<()> {
+        let _operation_guard = self.operation_lock.lock().await;
+        let finish_request_id = {
+            let mut guard = self.inner.lock().await;
+            if let Some(timer) = guard.batch_timer.take() {
+                timer.abort();
+            }
+            if guard.input_done_sent
+                || !(guard.ws.is_some()
+                    || guard.is_connected
+                    || !guard.pending_sentences.is_empty())
+            {
+                return Ok(());
+            }
+            guard.current_request_id
+        };
+
+        if let Err(e) = Self::ensure_connected(&self.inner, &self.base_url, &self.model).await {
+            let mut guard = self.inner.lock().await;
+            guard.active_permit = None;
+            return Err(e);
+        }
+        {
+            let guard = self.inner.lock().await;
+            if guard.current_request_id != finish_request_id || guard.input_done_sent {
+                return Ok(());
+            }
+        }
+
+        Self::flush_pending(&self.inner).await?;
+
+        let mut guard = self.inner.lock().await;
+        if guard.current_request_id != finish_request_id || guard.input_done_sent {
+            return Ok(());
+        }
+        if !guard.pending_sentences.is_empty() {
+            tracing::warn!(
+                "vLLM TTS finish_input skipped input.done with {} pending sentences",
+                guard.pending_sentences.len()
+            );
+            return Ok(());
+        }
+        guard.input_done_sent = true;
+        if let Some(ws) = guard.ws.as_mut() {
+            let msg = serde_json::json!({ "type": "input.done" });
+            ws.send(Message::Text(msg.to_string().into()))
+                .await
+                .map_err(|e| ProviderError::send(e.to_string()))?;
+            tracing::debug!("vLLM TTS: sent input.done");
+        }
         Ok(())
     }
 
@@ -577,6 +640,7 @@ impl TtsProvider for VllmTtsProvider {
     }
 
     async fn stop(&self) -> ProviderResult<()> {
+        let _operation_guard = self.operation_lock.lock().await;
         let mut guard = self.inner.lock().await;
 
         // 取消待发送的批量定时器
@@ -660,6 +724,7 @@ impl TtsProvider for VllmTtsProvider {
     }
 
     async fn destroy(&self) -> ProviderResult<()> {
+        let _operation_guard = self.operation_lock.lock().await;
         let mut guard = self.inner.lock().await;
         if let Some(timer) = guard.batch_timer.take() {
             timer.abort();

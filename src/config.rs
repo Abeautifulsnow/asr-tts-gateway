@@ -124,6 +124,7 @@ impl AppConfig {
     }
 
     pub fn from_yaml_str(source: &str) -> Result<Self, serde_yaml::Error> {
+        // Some Windows editors prepend a UTF-8 BOM; strip it before YAML parsing.
         let source = source.strip_prefix('\u{feff}').unwrap_or(source);
         let yaml_config = if source.trim().is_empty() {
             YamlConfig::default()
