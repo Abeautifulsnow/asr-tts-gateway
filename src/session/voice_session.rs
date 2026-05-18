@@ -607,6 +607,38 @@ fn find_sentence_boundary(text: &str) -> Option<usize> {
     None
 }
 
+/// 移除 emoji 字符（保留常见中/英文/数字/标点）
+fn remove_emojis(s: &str) -> String {
+    s.chars()
+        .filter(|c| {
+            let cp = *c as u32;
+            !(
+                (0x1F300..=0x1F9FF).contains(&cp)
+                    || (0x2600..=0x26FF).contains(&cp)
+                    || (0x2700..=0x27BF).contains(&cp)
+                    || (0x1F000..=0x1F02F).contains(&cp)
+                    || (0x1F0A0..=0x1F0FF).contains(&cp)
+                    || (0x1F100..=0x1F64F).contains(&cp)
+                    || (0x1F680..=0x1F6FF).contains(&cp)
+                    || (0x1F1E0..=0x1F1FF).contains(&cp)
+                    || (0xFE00..=0xFE0F).contains(&cp)
+                    || (0x1F900..=0x1F9FF).contains(&cp)
+                    || (0x1FA00..=0x1FA6F).contains(&cp)
+                    || (0x1FA70..=0x1FAFF).contains(&cp)
+                    || (0x2300..=0x23FF).contains(&cp)
+                    || (0x2B50..=0x2B55).contains(&cp)
+                    || (0x25A0..=0x25FF).contains(&cp)
+                    || cp == 0x3297
+                    || cp == 0x3299
+                    || cp == 0x303D
+                    || cp == 0x00A9
+                    || cp == 0x00AE
+                    || cp == 0x2122
+            )
+        })
+        .collect()
+}
+
 /// 清洗文本用于 TTS 合成
 pub fn sanitize_text_for_tts(text: &str) -> String {
     let mut s = text.to_string();
@@ -644,6 +676,23 @@ pub fn sanitize_text_for_tts(text: &str) -> String {
         s = s.replace("\n\n", "。");
     }
     s = s.replace('\n', "，");
+
+    // 移除 emoji、中英文括号、省略号，清理连续标点
+    s = remove_emojis(&s);
+    s = s.replace('（', " ").replace('）', " ").replace('(', " ").replace(')', " ");
+    s = s.replace("...", "。").replace("……", "。").replace('…', "。");
+    while s.contains("。。") {
+        s = s.replace("。。", "。");
+    }
+    while s.contains("，，") {
+        s = s.replace("，，", "，");
+    }
+    while s.contains("，。") {
+        s = s.replace("，。", "。");
+    }
+    while s.contains("。，") {
+        s = s.replace("。，", "。");
+    }
 
     s = RE_SPACE.replace_all(&s, " ").trim().to_string();
 
@@ -786,6 +835,21 @@ mod tests {
         assert!(!output.contains("**"));
         assert!(!output.contains("https://"));
         assert!(output.contains("1点5"));
+    }
+
+    #[test]
+    fn sanitize_text_removes_emoji_and_special_punctuation() {
+        let input = "🧪测试（括号）执行中...…✅完成";
+        let output = sanitize_text_for_tts(input);
+        assert!(!output.contains('🧪'));
+        assert!(!output.contains('✅'));
+        assert!(!output.contains('（'));
+        assert!(!output.contains('）'));
+        assert!(!output.contains("..."));
+        assert!(!output.contains("……"));
+        assert!(!output.contains('…'));
+        assert!(!output.contains("。。"));
+        assert!(output.contains("测试 括号 执行中。完成"));
     }
 
     #[tokio::test]

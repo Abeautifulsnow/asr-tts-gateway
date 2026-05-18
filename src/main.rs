@@ -327,6 +327,7 @@ async fn main() {
                 .await
                 .expect("Failed to install Ctrl+C handler");
             tracing::info!("Shutdown signal received, cleaning up sessions...");
+            // move keyword to take ownership of variable of `sm_shutdown`
             sm_shutdown.destroy_all().await;
             tracing::info!("All sessions destroyed, shutting down");
         })
