@@ -35,6 +35,80 @@ fn parse_socket_id(socket_id: &str) -> Option<Sid> {
     }
 }
 
+fn emit_to_socket<T: serde::Serialize>(
+    io: &socketioxide::SocketIo,
+    socket_id: &str,
+    event: &str,
+    data: &T,
+) {
+    if let Some(ns) = io.of("/audio") {
+        if let Some(socket) = parse_socket_id(socket_id).and_then(|sid| ns.get_socket(sid)) {
+            socket.emit(event, data).ok();
+        }
+    }
+}
+
+async fn finish_asr_and_emit(
+    session: &Arc<Mutex<VoiceSession>>,
+    io: &socketioxide::SocketIo,
+    socket_id: &str,
+    closed_event: &str,
+) {
+    let (asr, sid) = {
+        let mut guard = session.lock().await;
+        if !guard.is_asr_session_started() {
+            return;
+        }
+        guard.end_asr();
+        (guard.asr_provider(), guard.session_id.clone())
+    };
+
+    let result = asr.end_session().await;
+
+    // Always persist ASR result regardless of socket availability
+    {
+        let mut guard = session.lock().await;
+        if let Ok(ref r) = result {
+            guard.set_asr_result(&r.text);
+        }
+    }
+
+    if let Some(ns) = io.of("/audio") {
+        if let Some(socket) = parse_socket_id(socket_id).and_then(|s| ns.get_socket(s)) {
+            match &result {
+                Ok(r) => {
+                    socket
+                        .emit(
+                            "transcription",
+                            &serde_json::json!({
+                                "sessionId": sid,
+                                "text": r.text,
+                                "language": r.language,
+                                "isFinal": true,
+                            }),
+                        )
+                        .ok();
+                }
+                Err(e) => {
+                    socket
+                        .emit("error", &crate::error::SocketError::from(e))
+                        .ok();
+                }
+            }
+            socket
+                .emit(
+                    closed_event,
+                    &serde_json::json!({ "sessionId": sid }),
+                )
+                .ok();
+            return;
+        }
+    }
+    tracing::warn!(
+        "[{sid}] {closed_event}: socket unavailable, ASR result saved locally"
+    );
+}
+
 fn create_lock_indexes(session_id: &str, socket_id: &str) -> (usize, Option<usize>) {
     let session_index = shard_index(&("session", session_id));
     let socket_index = shard_index(&("socket", socket_id));
@@ -127,7 +201,6 @@ impl SessionManager {
         {
             let io = self.io.clone();
             let sid = session_id.to_string();
-            let log_sid = sid.clone();
             let socket_id = socket_id.to_string();
             let session_for_audio = session.clone();
             let guard = session.lock().await;
@@ -139,61 +212,47 @@ impl SessionManager {
                         let mut guard = session.lock().await;
                         guard.on_tts_audio_chunk();
                     });
-                    if let Some(ns) = io.of("/audio") {
-                        if let Some(socket) =
-                            parse_socket_id(&socket_id).and_then(|sid| ns.get_socket(sid))
-                        {
-                            socket
-                                .emit(
-                                    "audio_chunk",
-                                    &AudioChunkEvent {
-                                        session_id: sid.clone(),
-                                        sentence_id,
-                                        audio,
-                                    },
-                                )
-                                .ok();
-                        }
-                    }
+                    emit_to_socket(
+                        &io,
+                        &socket_id,
+                        "audio_chunk",
+                        &AudioChunkEvent {
+                            session_id: sid.clone(),
+                            sentence_id,
+                            audio,
+                        },
+                    );
                 }))
                 .await
                 .unwrap_or_else(|e| {
-                    tracing::warn!("[{log_sid}] Register TTS audio callback failed: {e}")
+                    tracing::warn!("[{session_id}] Register TTS audio callback failed: {e}")
                 });
         }
         {
             let io = self.io.clone();
             let sid = session_id.to_string();
-            let log_sid = sid.clone();
             let socket_id = socket_id.to_string();
             let guard = session.lock().await;
             guard
                 .tts_provider()
                 .on_sentence_done(Box::new(move |sentence_id| {
-                    if let Some(ns) = io.of("/audio") {
-                        if let Some(socket) =
-                            parse_socket_id(&socket_id).and_then(|sid| ns.get_socket(sid))
-                        {
-                            socket
-                                .emit(
-                                    "audio_done",
-                                    &serde_json::json!({
-                                        "sessionId": sid, "sentenceId": sentence_id
-                                    }),
-                                )
-                                .ok();
-                        }
-                    }
+                    emit_to_socket(
+                        &io,
+                        &socket_id,
+                        "audio_done",
+                        &serde_json::json!({
+                            "sessionId": sid, "sentenceId": sentence_id
+                        }),
+                    );
                 }))
                 .await
                 .unwrap_or_else(|e| {
-                    tracing::warn!("[{log_sid}] Register TTS sentence callback failed: {e}")
+                    tracing::warn!("[{session_id}] Register TTS sentence callback failed: {e}")
                 });
         }
         {
             let io = self.io.clone();
             let sid = session_id.to_string();
-            let log_sid = sid.clone();
             let socket_id = socket_id.to_string();
             let session_for_done = session.clone();
             let guard = session.lock().await;
@@ -205,24 +264,16 @@ impl SessionManager {
                         let mut guard = session.lock().await;
                         guard.on_tts_session_done();
                     });
-                    if let Some(ns) = io.of("/audio") {
-                        if let Some(socket) =
-                            parse_socket_id(&socket_id).and_then(|sid| ns.get_socket(sid))
-                        {
-                            socket
-                                .emit(
-                                    "session.done",
-                                    &serde_json::json!({
-                                        "sessionId": sid
-                                    }),
-                                )
-                                .ok();
-                        }
-                    }
+                    emit_to_socket(
+                        &io,
+                        &socket_id,
+                        "session.done",
+                        &serde_json::json!({ "sessionId": sid }),
+                    );
                 }))
                 .await
                 .unwrap_or_else(|e| {
-                    tracing::warn!("[{log_sid}] Register TTS done callback failed: {e}")
+                    tracing::warn!("[{session_id}] Register TTS done callback failed: {e}")
                 });
         }
         {
@@ -232,15 +283,12 @@ impl SessionManager {
             guard
                 .tts_provider()
                 .on_error(Box::new(move |err| {
-                    if let Some(ns) = io.of("/audio") {
-                        if let Some(socket) =
-                            parse_socket_id(&socket_id).and_then(|sid| ns.get_socket(sid))
-                        {
-                            socket
-                                .emit("error", &crate::error::SocketError::from(&err))
-                                .ok();
-                        }
-                    }
+                    emit_to_socket(
+                        &io,
+                        &socket_id,
+                        "error",
+                        &crate::error::SocketError::from(&err),
+                    );
                 }))
                 .await
                 .unwrap_or_else(|e| {
@@ -272,23 +320,17 @@ impl SessionManager {
             let socket_id = socket_id.to_string();
             let mut guard = session.lock().await;
             guard.on_transcription(Box::new(move |_sid, text, lang, is_final| {
-                if let Some(ns) = io.of("/audio") {
-                    if let Some(socket) =
-                        parse_socket_id(&socket_id).and_then(|sid| ns.get_socket(sid))
-                    {
-                        socket
-                            .emit(
-                                "transcription",
-                                &serde_json::json!({
-                                    "sessionId": _sid,
-                                    "text": text,
-                                    "language": lang.unwrap_or("zh"),
-                                    "isFinal": is_final,
-                                }),
-                            )
-                            .ok();
-                    }
-                }
+                emit_to_socket(
+                    &io,
+                    &socket_id,
+                    "transcription",
+                    &serde_json::json!({
+                        "sessionId": _sid,
+                        "text": text,
+                        "language": lang.unwrap_or("zh"),
+                        "isFinal": is_final,
+                    }),
+                );
             }));
         }
         {
@@ -296,23 +338,17 @@ impl SessionManager {
             let socket_id = socket_id.to_string();
             let mut guard = session.lock().await;
             guard.on_turn_state_change(Box::new(move |_sid, state| {
-                if let Some(ns) = io.of("/audio") {
-                    if let Some(socket) =
-                        parse_socket_id(&socket_id).and_then(|sid| ns.get_socket(sid))
-                    {
-                        socket
-                            .emit(
-                                "turn_state",
-                                &serde_json::json!({
-                                    "sessionId": _sid,
-                                    "status": state.status,
-                                    "currentTurn": state.current_turn,
-                                    "isInterrupted": state.is_interrupted,
-                                }),
-                            )
-                            .ok();
-                    }
-                }
+                emit_to_socket(
+                    &io,
+                    &socket_id,
+                    "turn_state",
+                    &serde_json::json!({
+                        "sessionId": _sid,
+                        "status": state.status,
+                        "currentTurn": state.current_turn,
+                        "isInterrupted": state.is_interrupted,
+                    }),
+                );
             }));
         }
         {
@@ -320,30 +356,24 @@ impl SessionManager {
             let socket_id = socket_id.to_string();
             let mut guard = session.lock().await;
             guard.on_barge_in_detected(Box::new(move |_sid, timestamp| {
-                if let Some(ns) = io.of("/audio") {
-                    if let Some(socket) =
-                        parse_socket_id(&socket_id).and_then(|sid| ns.get_socket(sid))
-                    {
-                        socket
-                            .emit(
-                                "barge_in_detected",
-                                &serde_json::json!({
-                                    "sessionId": _sid,
-                                    "timestamp": timestamp,
-                                }),
-                            )
-                            .ok();
-                        socket
-                            .emit(
-                                "audio_stopped",
-                                &serde_json::json!({
-                                    "sessionId": _sid,
-                                    "remainingSentences": 0,
-                                }),
-                            )
-                            .ok();
-                    }
-                }
+                emit_to_socket(
+                    &io,
+                    &socket_id,
+                    "barge_in_detected",
+                    &serde_json::json!({
+                        "sessionId": _sid,
+                        "timestamp": timestamp,
+                    }),
+                );
+                emit_to_socket(
+                    &io,
+                    &socket_id,
+                    "audio_stopped",
+                    &serde_json::json!({
+                        "sessionId": _sid,
+                        "remainingSentences": 0,
+                    }),
+                );
             }));
         }
         {
@@ -364,21 +394,15 @@ impl SessionManager {
             let socket_id = socket_id.to_string();
             let mut guard = session.lock().await;
             guard.on_audio_start(Box::new(move |_sid, sentence_id| {
-                if let Some(ns) = io.of("/audio") {
-                    if let Some(socket) =
-                        parse_socket_id(&socket_id).and_then(|sid| ns.get_socket(sid))
-                    {
-                        socket
-                            .emit(
-                                "audio_start",
-                                &serde_json::json!({
-                                    "sessionId": _sid,
-                                    "sentenceId": sentence_id,
-                                }),
-                            )
-                            .ok();
-                    }
-                }
+                emit_to_socket(
+                    &io,
+                    &socket_id,
+                    "audio_start",
+                    &serde_json::json!({
+                        "sessionId": _sid,
+                        "sentenceId": sentence_id,
+                    }),
+                );
             }));
         }
         {
@@ -386,22 +410,16 @@ impl SessionManager {
             let socket_id = socket_id.to_string();
             let mut guard = session.lock().await;
             guard.on_llm_stream(Box::new(move |_sid, text, is_complete| {
-                if let Some(ns) = io.of("/audio") {
-                    if let Some(socket) =
-                        parse_socket_id(&socket_id).and_then(|sid| ns.get_socket(sid))
-                    {
-                        socket
-                            .emit(
-                                "llm_stream",
-                                &serde_json::json!({
-                                    "sessionId": _sid,
-                                    "text": text,
-                                    "isComplete": is_complete,
-                                }),
-                            )
-                            .ok();
-                    }
-                }
+                emit_to_socket(
+                    &io,
+                    &socket_id,
+                    "llm_stream",
+                    &serde_json::json!({
+                        "sessionId": _sid,
+                        "text": text,
+                        "isComplete": is_complete,
+                    }),
+                );
             }));
         }
         {
@@ -409,58 +427,12 @@ impl SessionManager {
             let socket_id = socket_id.to_string();
             let session_for_auto = session.clone();
             let mut guard = session.lock().await;
-            guard.on_auto_asr_end(Box::new(move |sid| {
+            guard.on_auto_asr_end(Box::new(move |_sid| {
                 let io = io.clone();
                 let socket_id = socket_id.clone();
                 let session = session_for_auto.clone();
-                let sid = sid.to_string();
                 spawn_logged("session_auto_asr_end", async move {
-                    let asr = {
-                        let mut guard = session.lock().await;
-                        if !guard.is_asr_session_started() {
-                            return;
-                        }
-                        guard.end_asr();
-                        guard.asr_provider()
-                    };
-
-                    let result = asr.end_session().await;
-                    if let Some(ns) = io.of("/audio") {
-                        if let Some(socket) =
-                            parse_socket_id(&socket_id).and_then(|sid| ns.get_socket(sid))
-                        {
-                            match result {
-                                Ok(result) => {
-                                    socket
-                                        .emit(
-                                            "transcription",
-                                            &serde_json::json!({
-                                                "sessionId": sid,
-                                                "text": result.text,
-                                                "language": result.language,
-                                                "isFinal": true,
-                                            }),
-                                        )
-                                        .ok();
-                                    let mut guard = session.lock().await;
-                                    guard.set_asr_result(&result.text);
-                                }
-                                Err(e) => {
-                                    socket
-                                        .emit("error", &crate::error::SocketError::from(&e))
-                                        .ok();
-                                }
-                            }
-                            socket
-                                .emit(
-                                    "asr-auto-ended",
-                                    &serde_json::json!({
-                                        "sessionId": sid
-                                    }),
-                                )
-                                .ok();
-                        }
-                    }
+                    finish_asr_and_emit(&session, &io, &socket_id, "asr-auto-ended").await;
                 });
             }));
         }
@@ -491,18 +463,36 @@ impl SessionManager {
             guard
                 .asr_provider()
                 .on_error(Box::new(move |err| {
-                    if let Some(ns) = io.of("/audio") {
-                        if let Some(socket) =
-                            parse_socket_id(&socket_id).and_then(|sid| ns.get_socket(sid))
-                        {
-                            socket
-                                .emit("error", &crate::error::SocketError::from(&err))
-                                .ok();
-                        }
-                    }
+                    emit_to_socket(
+                        &io,
+                        &socket_id,
+                        "error",
+                        &crate::error::SocketError::from(&err),
+                    );
                 }))
                 .await
                 .unwrap_or_else(|e| tracing::warn!("Register ASR error callback failed: {e}"));
+            drop(guard);
+        }
+
+        // ── 注册 ASR closed 回调（Aliyun VAD 先于本地 auto-endpoint 结束时触发）──
+        {
+            let io = self.io.clone();
+            let socket_id = socket_id.to_string();
+            let session_for_closed = session.clone();
+            let guard = session.lock().await;
+            guard
+                .asr_provider()
+                .on_closed(Box::new(move || {
+                    let io = io.clone();
+                    let socket_id = socket_id.clone();
+                    let session = session_for_closed.clone();
+                    spawn_logged("session_asr_closed", async move {
+                        finish_asr_and_emit(&session, &io, &socket_id, "asr-closed").await;
+                    });
+                }))
+                .await
+                .unwrap_or_else(|e| tracing::warn!("Register ASR closed callback failed: {e}"));
             drop(guard);
         }
 

@@ -11,7 +11,10 @@ use crate::providers::{
 };
 
 /// 自动静默检测阈值：连续 N 次相同 interim 文本则触发 auto-endpoint
-const SILENCE_STABLE_THRESHOLD: u32 = 3;
+const STABLE_DURATION_MS: u64 = 800;
+
+/// 强制分割时句子的最小长度（字符数），低于此值不触发边界分割
+const MIN_FORCE_SPLIT_CHARS: usize = 5;
 
 static RE_TABLE: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"\|[^\n]*\|").expect("valid table regex"));
@@ -76,7 +79,7 @@ pub struct VoiceSession {
 
     // ASR 自动静默检测
     last_interim_text: String,
-    stable_interim_count: u32,
+    stable_since: Option<std::time::Instant>,
     asr_end_at: Option<std::time::Instant>,
     ai_speech_start_at: Option<std::time::Instant>,
 
@@ -149,7 +152,7 @@ impl VoiceSession {
             asr_audio_buffer: Vec::new(),
             asr_session_started: false,
             last_interim_text: String::new(),
-            stable_interim_count: 0,
+            stable_since: None,
             asr_end_at: None,
             ai_speech_start_at: None,
             tts_buffer: String::new(),
@@ -277,7 +280,7 @@ impl VoiceSession {
         self.status = LISTENING;
         self.asr_audio_buffer.clear();
         self.last_interim_text.clear();
-        self.stable_interim_count = 0;
+        self.stable_since = None;
         self.asr_end_at = None;
 
         if self.is_full_duplex {
@@ -385,20 +388,27 @@ impl VoiceSession {
 
         // 自动静默检测
         if text == self.last_interim_text {
-            self.stable_interim_count += 1;
-            if self.stable_interim_count >= SILENCE_STABLE_THRESHOLD {
+            if self.stable_since.is_none() {
+                self.stable_since = Some(std::time::Instant::now());
+            }
+            let elapsed_ms = self
+                .stable_since
+                .map(|t| t.elapsed().as_millis() as u64)
+                .unwrap_or(0);
+            if elapsed_ms >= STABLE_DURATION_MS {
                 tracing::info!(
-                    "[{}] Auto-endpoint detected ({} consecutive stable interims)",
+                    "[{}] Auto-endpoint detected (interim stable for {}ms >= {}ms)",
                     self.session_id,
-                    self.stable_interim_count
+                    elapsed_ms,
+                    STABLE_DURATION_MS
                 );
                 for cb in &self.on_auto_asr_end {
                     cb(&self.session_id);
                 }
-                self.stable_interim_count = 0;
+                self.stable_since = None;
             }
         } else {
-            self.stable_interim_count = 0;
+            self.stable_since = None;
             self.last_interim_text = text.to_string();
         }
     }
@@ -459,7 +469,11 @@ impl VoiceSession {
         // 匹配硬句子边界
         if let Some(idx) = find_sentence_boundary(&buf) {
             let sentence = buf[..idx].trim().to_string();
-            if sentence.len() >= min_length {
+            // Take the boundary sentence if it's long enough, OR if the buffer
+            // exceeds force_length (we must split regardless of sentence length)
+            if sentence.len() >= min_length
+                || (buf.len() >= force_length && sentence.len() >= MIN_FORCE_SPLIT_CHARS)
+            {
                 self.tts_buffer = buf[idx..].to_string();
                 sentences.push((sentence, self.tts_send_index));
                 self.tts_send_index += 1;
@@ -468,17 +482,8 @@ impl VoiceSession {
             }
         }
 
-        // 强制长度切割
+        // No boundary found but buffer exceeds force_length — hard split
         if buf.len() >= force_length {
-            if let Some(idx) = find_sentence_boundary(&buf) {
-                let sentence = buf[..idx].trim().to_string();
-                if sentence.len() >= std::cmp::min(min_length, 10) {
-                    self.tts_buffer = buf[idx..].to_string();
-                    sentences.push((sentence, self.tts_send_index));
-                    self.tts_send_index += 1;
-                    return;
-                }
-            }
             sentences.push((buf, self.tts_send_index));
             self.tts_send_index += 1;
             self.tts_buffer.clear();
@@ -612,29 +617,27 @@ fn remove_emojis(s: &str) -> String {
     s.chars()
         .filter(|c| {
             let cp = *c as u32;
-            !(
-                (0x1F300..=0x1F9FF).contains(&cp)
-                    || (0x2600..=0x26FF).contains(&cp)
-                    || (0x2700..=0x27BF).contains(&cp)
-                    || (0x1F000..=0x1F02F).contains(&cp)
-                    || (0x1F0A0..=0x1F0FF).contains(&cp)
-                    || (0x1F100..=0x1F64F).contains(&cp)
-                    || (0x1F680..=0x1F6FF).contains(&cp)
-                    || (0x1F1E0..=0x1F1FF).contains(&cp)
-                    || (0xFE00..=0xFE0F).contains(&cp)
-                    || (0x1F900..=0x1F9FF).contains(&cp)
-                    || (0x1FA00..=0x1FA6F).contains(&cp)
-                    || (0x1FA70..=0x1FAFF).contains(&cp)
-                    || (0x2300..=0x23FF).contains(&cp)
-                    || (0x2B50..=0x2B55).contains(&cp)
-                    || (0x25A0..=0x25FF).contains(&cp)
-                    || cp == 0x3297
-                    || cp == 0x3299
-                    || cp == 0x303D
-                    || cp == 0x00A9
-                    || cp == 0x00AE
-                    || cp == 0x2122
-            )
+            !((0x1F300..=0x1F9FF).contains(&cp)
+                || (0x2600..=0x26FF).contains(&cp)
+                || (0x2700..=0x27BF).contains(&cp)
+                || (0x1F000..=0x1F02F).contains(&cp)
+                || (0x1F0A0..=0x1F0FF).contains(&cp)
+                || (0x1F100..=0x1F64F).contains(&cp)
+                || (0x1F680..=0x1F6FF).contains(&cp)
+                || (0x1F1E0..=0x1F1FF).contains(&cp)
+                || (0xFE00..=0xFE0F).contains(&cp)
+                || (0x1F900..=0x1F9FF).contains(&cp)
+                || (0x1FA00..=0x1FA6F).contains(&cp)
+                || (0x1FA70..=0x1FAFF).contains(&cp)
+                || (0x2300..=0x23FF).contains(&cp)
+                || (0x2B50..=0x2B55).contains(&cp)
+                || (0x25A0..=0x25FF).contains(&cp)
+                || cp == 0x3297
+                || cp == 0x3299
+                || cp == 0x303D
+                || cp == 0x00A9
+                || cp == 0x00AE
+                || cp == 0x2122)
         })
         .collect()
 }
@@ -679,8 +682,11 @@ pub fn sanitize_text_for_tts(text: &str) -> String {
 
     // 移除 emoji、中英文括号、省略号，清理连续标点
     s = remove_emojis(&s);
-    s = s.replace('（', " ").replace('）', " ").replace('(', " ").replace(')', " ");
-    s = s.replace("...", "。").replace("……", "。").replace('…', "。");
+    s = s.replace(['（', '）', '(', ')'], " ");
+    s = s
+        .replace("...", "。")
+        .replace("……", "。")
+        .replace('…', "。");
     while s.contains("。。") {
         s = s.replace("。。", "。");
     }
