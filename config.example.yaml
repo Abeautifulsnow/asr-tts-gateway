@@ -41,6 +41,8 @@ aliyun:
   tts_model: qwen3-tts-instruct-flash-realtime
   asr_url: wss://dashscope.aliyuncs.com/api-ws/v1/realtime
   tts_url: wss://dashscope.aliyuncs.com/api-ws/v1/realtime
+  # Fail the current sentence if no TTS response activity arrives after commit within this window.
+  tts_response_activity_timeout_ms: 15000
 
 session:
   max_concurrent_sessions: 20

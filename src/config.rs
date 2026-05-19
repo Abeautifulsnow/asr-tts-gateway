@@ -33,6 +33,7 @@ pub struct AppConfig {
     pub aliyun_tts_model: String,
     pub aliyun_asr_url: String,
     pub aliyun_tts_url: String,
+    pub aliyun_tts_response_activity_timeout_ms: u64,
 
     // Session
     pub max_concurrent_sessions: usize,
@@ -296,6 +297,8 @@ struct AliyunConfig {
     asr_url: String,
     #[serde(default = "default_aliyun_url")]
     tts_url: String,
+    #[serde(default = "default_aliyun_tts_response_activity_timeout_ms")]
+    tts_response_activity_timeout_ms: u64,
 }
 
 impl Default for AliyunConfig {
@@ -306,6 +309,7 @@ impl Default for AliyunConfig {
             tts_model: default_aliyun_tts_model(),
             asr_url: default_aliyun_url(),
             tts_url: default_aliyun_url(),
+            tts_response_activity_timeout_ms: default_aliyun_tts_response_activity_timeout_ms(),
         }
     }
 }
@@ -410,6 +414,10 @@ fn default_aliyun_url() -> String {
     "wss://dashscope.aliyuncs.com/api-ws/v1/realtime".to_string()
 }
 
+fn default_aliyun_tts_response_activity_timeout_ms() -> u64 {
+    15_000
+}
+
 fn default_max_concurrent_sessions() -> usize {
     50
 }
@@ -470,6 +478,7 @@ impl From<YamlConfig> for AppConfig {
             aliyun_tts_model: value.aliyun.tts_model,
             aliyun_asr_url: value.aliyun.asr_url,
             aliyun_tts_url: value.aliyun.tts_url,
+            aliyun_tts_response_activity_timeout_ms: value.aliyun.tts_response_activity_timeout_ms,
 
             max_concurrent_sessions: value.session.max_concurrent_sessions,
             session_idle_timeout_ms: value.session.idle_timeout_ms,
@@ -579,6 +588,7 @@ aliyun:
   tts_model: aliyun-tts
   asr_url: wss://asr.example.test
   tts_url: wss://tts.example.test
+  tts_response_activity_timeout_ms: 12345
 session:
   max_concurrent_sessions: 3
   idle_timeout_ms: 4000
@@ -603,6 +613,7 @@ audio:
         assert_eq!(config.aliyun_asr_url, "wss://asr.example.test");
         assert_eq!(config.session_idle_timeout_ms, 4000);
         assert_eq!(config.tts_sample_rate, 22050);
+        assert_eq!(config.aliyun_tts_response_activity_timeout_ms, 12_345);
     }
 
     #[test]
@@ -763,6 +774,7 @@ vllm:
             config.aliyun_tts_url,
             "wss://dashscope.aliyuncs.com/api-ws/v1/realtime"
         );
+        assert_eq!(config.aliyun_tts_response_activity_timeout_ms, 15_000);
         assert_eq!(config.session_idle_timeout_ms, 30000);
     }
 }

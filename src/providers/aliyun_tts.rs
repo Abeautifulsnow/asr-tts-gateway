@@ -54,6 +54,10 @@ struct Inner {
     sentence_queue: Vec<PendingSentence>,
     current_batch: Vec<u32>,
     is_first_batch: bool,
+    response_activity_timeout: Duration,
+    base_url: String,
+    api_key: String,
+    model: String,
     finish_requested: bool,
     finish_sent: bool,
     batch_timer: Option<tokio::task::JoinHandle<()>>,
@@ -77,7 +81,6 @@ pub struct AliyunTtsProvider {
 const BATCH_DELAY_FIRST_MS: u64 = 50;
 const BATCH_DELAY_FOLLOW_MS: u64 = 150;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const RESPONSE_ACTIVITY_TIMEOUT: Duration = Duration::from_secs(15);
 
 impl AliyunTtsProvider {
     pub fn new(config: &AppConfig) -> Self {
@@ -99,6 +102,12 @@ impl AliyunTtsProvider {
                 sentence_queue: Vec::new(),
                 current_batch: Vec::new(),
                 is_first_batch: true,
+                response_activity_timeout: Duration::from_millis(
+                    config.aliyun_tts_response_activity_timeout_ms,
+                ),
+                base_url: config.aliyun_tts_url.clone(),
+                api_key: config.dashscope_api_key.clone(),
+                model: config.aliyun_tts_model.clone(),
                 finish_requested: false,
                 finish_sent: false,
                 batch_timer: None,
@@ -309,11 +318,16 @@ impl AliyunTtsProvider {
                 sentence.sentence_id,
                 sentence.text
             );
+            let timeout = guard.response_activity_timeout;
             Self::cancel_response_watchdog(&mut guard);
             guard.response_watchdog = Some(Self::schedule_response_watchdog(
                 inner.clone(),
                 guard.current_request_id,
                 sentence.sentence_id,
+                timeout,
+                guard.base_url.clone(),
+                guard.api_key.clone(),
+                guard.model.clone(),
             ));
         }
 
@@ -379,11 +393,16 @@ impl AliyunTtsProvider {
 
     fn refresh_response_watchdog(guard: &mut Inner, inner: Arc<Mutex<Inner>>, conn_id: u32) {
         if let Some(sentence_id) = guard.active_sentence_id {
+            let timeout = guard.response_activity_timeout;
             Self::cancel_response_watchdog(guard);
             guard.response_watchdog = Some(Self::schedule_response_watchdog(
                 inner,
                 conn_id,
                 sentence_id,
+                timeout,
+                guard.base_url.clone(),
+                guard.api_key.clone(),
+                guard.model.clone(),
             ));
         }
     }
@@ -404,16 +423,24 @@ impl AliyunTtsProvider {
         tracing::warn!(
             sentence_id,
             queued_sentences = queued,
-            timeout_ms = RESPONSE_ACTIVITY_TIMEOUT.as_millis() as u64,
-            "Aliyun TTS response inactivity timeout after input_text_buffer.commit"
+            timeout_ms = guard.response_activity_timeout.as_millis() as u64,
+            "Aliyun TTS response inactivity timeout, skipping sentence"
         );
-        let err = ProviderError::timeout(format!(
-            "Aliyun TTS response inactivity timeout after input_text_buffer.commit, sentence_id={sentence_id}"
-        ));
-        // Called by the watchdog task itself on timeout; remove its stored handle
-        // before reset so the task does not abort itself.
+
+        if guard.active_sentence_is_last_fragment && !guard.active_sentence_done_emitted {
+            guard.active_sentence_done_emitted = true;
+            for cb in &guard.sentence_done_handlers {
+                cb(sentence_id);
+            }
+        }
+
         guard.response_watchdog = None;
-        Self::fail_current_session_locked(guard, err);
+        guard.is_sending = false;
+        Self::clear_active_sentence(guard);
+        guard.current_batch.clear();
+        // Drop the stale connection so the next flush reconnects on a fresh WebSocket.
+        guard.ws = None;
+        guard.is_ready = false;
         true
     }
 
@@ -421,12 +448,49 @@ impl AliyunTtsProvider {
         inner: Arc<Mutex<Inner>>,
         request_id: u32,
         sentence_id: u32,
+        timeout: Duration,
+        base_url: String,
+        api_key: String,
+        model: String,
     ) -> tokio::task::JoinHandle<()> {
         spawn_logged("aliyun_tts_response_watchdog", async move {
-            tokio::time::sleep(RESPONSE_ACTIVITY_TIMEOUT).await;
+            tokio::time::sleep(timeout).await;
 
-            let mut guard = inner.lock().await;
-            Self::handle_response_timeout_locked(&mut guard, request_id, sentence_id);
+            let should_flush = {
+                let mut guard = inner.lock().await;
+                if !Self::handle_response_timeout_locked(&mut guard, request_id, sentence_id) {
+                    return;
+                }
+                if !guard.sentence_queue.is_empty() {
+                    true
+                } else if guard.finish_requested {
+                    if let Err(e) = Self::send_session_finish_locked(&mut guard).await {
+                        tracing::error!("Aliyun TTS session.finish failed after skip: {e}");
+                        Self::fail_current_session_locked(&mut guard, e);
+                    }
+                    false
+                } else {
+                    false
+                }
+            };
+
+            if should_flush {
+                {
+                    let mut guard = inner.lock().await;
+                    if guard.current_request_id != request_id {
+                        return;
+                    }
+                    if let Err(e) =
+                        Self::ensure_connected(&mut guard, &base_url, &api_key, &model, &inner)
+                            .await
+                    {
+                        tracing::error!("TTS reconnect after timeout failed: {e}");
+                        Self::fail_current_session_locked(&mut guard, e);
+                        return;
+                    }
+                }
+                let _ = Self::flush_batch(&inner).await;
+            }
         })
     }
 
@@ -943,7 +1007,6 @@ impl TtsProvider for AliyunTtsProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::ProviderErrorCode;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn test_inner() -> Inner {
@@ -965,6 +1028,10 @@ mod tests {
             }],
             current_batch: vec![42],
             is_first_batch: false,
+            response_activity_timeout: Duration::from_millis(15_000),
+            base_url: "wss://test.example.com".to_string(),
+            api_key: "test-key".to_string(),
+            model: "test-model".to_string(),
             finish_requested: true,
             finish_sent: false,
             batch_timer: None,
@@ -1007,18 +1074,15 @@ mod tests {
         assert!(!inner.is_ready);
         assert!(!inner.is_sending);
         assert_eq!(inner.active_sentence_id, None);
-        assert!(inner.sentence_queue.is_empty());
+        assert_eq!(inner.sentence_queue.len(), 1);
         assert!(inner.current_batch.is_empty());
-        assert!(!inner.finish_requested);
+        assert!(inner.finish_requested);
         assert!(!inner.finish_sent);
-        assert_eq!(inner.active_timer_request_id, None);
-        assert_eq!(inner.current_request_id, 8);
-        assert_eq!(errors.load(Ordering::SeqCst), 1);
-        assert_eq!(done.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            *error_codes.lock().unwrap(),
-            vec![ProviderErrorCode::Timeout]
-        );
+        assert_eq!(inner.active_timer_request_id, Some(7));
+        assert_eq!(inner.current_request_id, 7);
+        assert_eq!(errors.load(Ordering::SeqCst), 0);
+        assert_eq!(done.load(Ordering::SeqCst), 0);
+        assert!(error_codes.lock().unwrap().is_empty());
     }
 
     #[test]

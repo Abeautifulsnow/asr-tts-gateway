@@ -96,17 +96,12 @@ async fn finish_asr_and_emit(
                 }
             }
             socket
-                .emit(
-                    closed_event,
-                    &serde_json::json!({ "sessionId": sid }),
-                )
+                .emit(closed_event, &serde_json::json!({ "sessionId": sid }))
                 .ok();
             return;
         }
     }
-    tracing::warn!(
-        "[{sid}] {closed_event}: socket unavailable, ASR result saved locally"
-    );
+    tracing::warn!("[{sid}] {closed_event}: socket unavailable, ASR result saved locally");
 }
 
 fn create_lock_indexes(session_id: &str, socket_id: &str) -> (usize, Option<usize>) {
