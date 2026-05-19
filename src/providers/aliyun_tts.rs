@@ -603,10 +603,11 @@ impl AliyunTtsProvider {
                         }
                     }
                     Some(Ok(Message::Binary(data))) => {
-                        let guard = inner.lock().await;
+                        let mut guard = inner.lock().await;
                         if guard.current_request_id != conn_id {
                             continue;
                         }
+                        Self::refresh_response_watchdog(&mut guard, inner.clone(), conn_id);
                         let sid = guard.active_sentence_id.unwrap_or(0);
                         for cb in &guard.audio_chunk_handlers {
                             cb(Bytes::copy_from_slice(&data), sid);
