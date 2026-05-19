@@ -30,6 +30,7 @@ struct PendingSentence {
     sentence_id: u32,
     text: String,
     is_last_fragment: bool,
+    retries: u32,
 }
 
 struct ConnectSnapshot {
@@ -49,8 +50,10 @@ struct Inner {
     sample_rate: u32,
     config_generation: u64,
     active_sentence_id: Option<u32>,
+    active_sentence_text: Option<String>,
     active_sentence_is_last_fragment: bool,
     active_sentence_done_emitted: bool,
+    active_sentence_retries: u32,
     sentence_queue: Vec<PendingSentence>,
     current_batch: Vec<u32>,
     is_first_batch: bool,
@@ -81,6 +84,7 @@ pub struct AliyunTtsProvider {
 const BATCH_DELAY_FIRST_MS: u64 = 50;
 const BATCH_DELAY_FOLLOW_MS: u64 = 150;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_SENTENCE_RETRIES: u32 = 1;
 
 impl AliyunTtsProvider {
     pub fn new(config: &AppConfig) -> Self {
@@ -97,8 +101,10 @@ impl AliyunTtsProvider {
                 sample_rate: 24000,
                 config_generation: 0,
                 active_sentence_id: None,
+                active_sentence_text: None,
                 active_sentence_is_last_fragment: false,
                 active_sentence_done_emitted: false,
+                active_sentence_retries: 0,
                 sentence_queue: Vec::new(),
                 current_batch: Vec::new(),
                 is_first_batch: true,
@@ -298,8 +304,10 @@ impl AliyunTtsProvider {
         let sentence = guard.sentence_queue.remove(0);
         guard.current_batch = vec![sentence.sentence_id];
         guard.active_sentence_id = Some(sentence.sentence_id);
+        guard.active_sentence_text = Some(sentence.text.clone());
         guard.active_sentence_is_last_fragment = sentence.is_last_fragment;
         guard.active_sentence_done_emitted = false;
+        guard.active_sentence_retries = sentence.retries;
         guard.is_sending = true;
         guard.is_first_batch = false;
 
@@ -355,8 +363,10 @@ impl AliyunTtsProvider {
 
     fn clear_active_sentence(guard: &mut Inner) {
         guard.active_sentence_id = None;
+        guard.active_sentence_text = None;
         guard.active_sentence_is_last_fragment = false;
         guard.active_sentence_done_emitted = false;
+        guard.active_sentence_retries = 0;
     }
 
     fn cancel_response_watchdog(guard: &mut Inner) {
@@ -419,18 +429,43 @@ impl AliyunTtsProvider {
             return false;
         }
 
+        let retries = guard.active_sentence_retries;
+        let will_retry = retries < MAX_SENTENCE_RETRIES;
         let queued = guard.sentence_queue.len();
-        tracing::warn!(
-            sentence_id,
-            queued_sentences = queued,
-            timeout_ms = guard.response_activity_timeout.as_millis() as u64,
-            "Aliyun TTS response inactivity timeout, skipping sentence"
-        );
 
-        if guard.active_sentence_is_last_fragment && !guard.active_sentence_done_emitted {
-            guard.active_sentence_done_emitted = true;
-            for cb in &guard.sentence_done_handlers {
-                cb(sentence_id);
+        if will_retry {
+            tracing::warn!(
+                sentence_id,
+                retries = retries + 1,
+                queued_sentences = queued,
+                timeout_ms = guard.response_activity_timeout.as_millis() as u64,
+                "Aliyun TTS response inactivity timeout, retrying sentence"
+            );
+            // Re-insert the sentence at the front of the queue for retry.
+            if let Some(text) = guard.active_sentence_text.take() {
+                guard.sentence_queue.insert(
+                    0,
+                    PendingSentence {
+                        sentence_id,
+                        text,
+                        is_last_fragment: guard.active_sentence_is_last_fragment,
+                        retries: retries + 1,
+                    },
+                );
+            }
+        } else {
+            tracing::warn!(
+                sentence_id,
+                retries,
+                queued_sentences = queued,
+                timeout_ms = guard.response_activity_timeout.as_millis() as u64,
+                "Aliyun TTS response inactivity timeout, skipping sentence after max retries"
+            );
+            if guard.active_sentence_is_last_fragment && !guard.active_sentence_done_emitted {
+                guard.active_sentence_done_emitted = true;
+                for cb in &guard.sentence_done_handlers {
+                    cb(sentence_id);
+                }
             }
         }
 
@@ -799,6 +834,7 @@ impl TtsProvider for AliyunTtsProvider {
                     sentence_id,
                     text: fragment,
                     is_last_fragment: idx == last_idx,
+                    retries: 0,
                 });
             }
         }
@@ -1019,12 +1055,15 @@ mod tests {
             sample_rate: 24000,
             config_generation: 0,
             active_sentence_id: Some(42),
+            active_sentence_text: Some("hello".to_string()),
             active_sentence_is_last_fragment: true,
             active_sentence_done_emitted: false,
+            active_sentence_retries: 0,
             sentence_queue: vec![PendingSentence {
                 sentence_id: 43,
                 text: "next".to_string(),
                 is_last_fragment: true,
+                retries: 0,
             }],
             current_batch: vec![42],
             is_first_batch: false,
@@ -1046,23 +1085,13 @@ mod tests {
     }
 
     #[test]
-    fn response_inactivity_timeout_clears_inflight_state_and_notifies_callbacks() {
-        let errors = Arc::new(AtomicUsize::new(0));
+    fn response_inactivity_timeout_requeues_sentence_on_first_attempt() {
         let done = Arc::new(AtomicUsize::new(0));
-        let error_codes = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut inner = test_inner();
 
         {
-            let errors = errors.clone();
-            let error_codes = error_codes.clone();
-            inner.error_handlers.push(Box::new(move |err| {
-                errors.fetch_add(1, Ordering::SeqCst);
-                error_codes.lock().unwrap().push(err.code());
-            }));
-        }
-        {
             let done = done.clone();
-            inner.session_done_handlers.push(Box::new(move || {
+            inner.sentence_done_handlers.push(Box::new(move |_| {
                 done.fetch_add(1, Ordering::SeqCst);
             }));
         }
@@ -1074,15 +1103,43 @@ mod tests {
         assert!(!inner.is_ready);
         assert!(!inner.is_sending);
         assert_eq!(inner.active_sentence_id, None);
-        assert_eq!(inner.sentence_queue.len(), 1);
+        // Sentence re-queued at front + original "next" sentence
+        assert_eq!(inner.sentence_queue.len(), 2);
+        assert_eq!(inner.sentence_queue[0].sentence_id, 42);
+        assert_eq!(inner.sentence_queue[0].retries, 1);
+        assert_eq!(inner.sentence_queue[0].text, "hello");
+        assert_eq!(inner.sentence_queue[1].sentence_id, 43);
         assert!(inner.current_batch.is_empty());
-        assert!(inner.finish_requested);
-        assert!(!inner.finish_sent);
-        assert_eq!(inner.active_timer_request_id, Some(7));
-        assert_eq!(inner.current_request_id, 7);
-        assert_eq!(errors.load(Ordering::SeqCst), 0);
+        // No done callback on retry
         assert_eq!(done.load(Ordering::SeqCst), 0);
-        assert!(error_codes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn response_inactivity_timeout_skips_sentence_after_max_retries() {
+        let done = Arc::new(AtomicUsize::new(0));
+        let mut inner = test_inner();
+        inner.active_sentence_retries = MAX_SENTENCE_RETRIES;
+
+        {
+            let done = done.clone();
+            inner.sentence_done_handlers.push(Box::new(move |_| {
+                done.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+
+        assert!(AliyunTtsProvider::handle_response_timeout_locked(
+            &mut inner, 7, 42
+        ));
+
+        assert!(!inner.is_ready);
+        assert!(!inner.is_sending);
+        assert_eq!(inner.active_sentence_id, None);
+        // Sentence NOT re-queued, only original "next" remains
+        assert_eq!(inner.sentence_queue.len(), 1);
+        assert_eq!(inner.sentence_queue[0].sentence_id, 43);
+        assert!(inner.current_batch.is_empty());
+        // Done callback fired for last_fragment skip
+        assert_eq!(done.load(Ordering::SeqCst), 1);
     }
 
     #[test]
