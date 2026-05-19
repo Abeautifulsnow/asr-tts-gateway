@@ -61,6 +61,7 @@ pub struct AliyunAsrProvider {
     base_url: String,
     language: Mutex<String>,
     sample_rate: Mutex<u32>,
+    silence_duration_ms: u64,
     inner: Mutex<Inner>,
 }
 
@@ -72,6 +73,7 @@ impl AliyunAsrProvider {
             base_url: config.aliyun_asr_url.clone(),
             language: Mutex::new("zh".to_string()),
             sample_rate: Mutex::new(16000),
+            silence_duration_ms: config.aliyun_asr_silence_duration_ms,
             inner: Mutex::new(Inner {
                 ws_write: None,
                 is_ready: false,
@@ -139,7 +141,7 @@ impl AliyunAsrProvider {
                 "input_audio_format": "pcm",
                 "sample_rate": sr,
                 "input_audio_transcription": { "model": self.model, "language": lang },
-                "turn_detection": { "type": "server_vad", "threshold": 0.5, "silence_duration_ms": 500 }
+                "turn_detection": { "type": "server_vad", "threshold": 0.5, "silence_duration_ms": self.silence_duration_ms }
             }
         });
 

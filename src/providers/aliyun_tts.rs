@@ -685,11 +685,12 @@ impl AliyunTtsProvider {
                                 let msg = event["error"]["message"]
                                     .as_str()
                                     .unwrap_or("Unknown TTS error");
-                                tracing::error!("Aliyun TTS error: {msg}");
                                 let mut guard = inner.lock().await;
                                 if guard.current_request_id != conn_id {
+                                    tracing::debug!("Aliyun TTS error on stale conn: {msg}");
                                     break;
                                 }
+                                tracing::error!("Aliyun TTS error: {msg}");
                                 let err = if msg.to_ascii_lowercase().contains("timeout") {
                                     ProviderError::timeout(msg.to_string())
                                 } else {
@@ -713,9 +714,9 @@ impl AliyunTtsProvider {
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => {
-                        tracing::warn!("Aliyun TTS WebSocket closed unexpectedly");
                         let mut guard = inner.lock().await;
                         if guard.current_request_id == conn_id {
+                            tracing::warn!("Aliyun TTS WebSocket closed unexpectedly");
                             let had_pending = !guard.sentence_queue.is_empty() || guard.is_sending;
                             if had_pending {
                                 let err = ProviderError::receive(
@@ -729,6 +730,8 @@ impl AliyunTtsProvider {
                                 }
                                 guard.current_request_id += 1;
                             }
+                        } else {
+                            tracing::debug!("Aliyun TTS WebSocket closed (stale conn_id)");
                         }
                         break;
                     }

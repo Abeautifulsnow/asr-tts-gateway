@@ -11,7 +11,8 @@ use crate::providers::{
 };
 
 /// 自动静默检测阈值：连续 N 次相同 interim 文本则触发 auto-endpoint
-const STABLE_DURATION_MS: u64 = 800;
+/// 默认值可通过 config.yaml session.asr_stable_duration_ms 覆盖
+const DEFAULT_STABLE_DURATION_MS: u64 = 1200;
 
 /// 强制分割时句子的最小长度（字符数），低于此值不触发边界分割
 const MIN_FORCE_SPLIT_CHARS: usize = 5;
@@ -44,6 +45,7 @@ type BargeInCb = Box<dyn Fn(&str, u64) + Send + Sync>;
 type AudioStartCb = Box<dyn Fn(&str, u32) + Send + Sync>;
 type LlmStreamCb = Box<dyn Fn(&str, &str, bool) + Send + Sync>;
 type AutoAsrEndCb = Box<dyn Fn(&str) + Send + Sync>;
+type SilenceTimeoutCb = Box<dyn Fn(&str) + Send + Sync>;
 type BargeActionCb = Box<dyn Fn() + Send + Sync>;
 
 pub struct VoiceSession {
@@ -80,8 +82,15 @@ pub struct VoiceSession {
     // ASR 自动静默检测
     last_interim_text: String,
     stable_since: Option<std::time::Instant>,
+    stable_duration_ms: u64,
     asr_end_at: Option<std::time::Instant>,
     ai_speech_start_at: Option<std::time::Instant>,
+
+    // ASR 无语音输入超时
+    asr_started_at: Option<std::time::Instant>,
+    has_spoken: bool,
+    silence_timeout_fired: bool,
+    silence_timeout_ms: u64,
 
     // TTS 文本缓冲（服务端句子分割）
     tts_buffer: String,
@@ -94,6 +103,7 @@ pub struct VoiceSession {
     on_audio_start: Vec<AudioStartCb>,
     on_llm_stream: Vec<LlmStreamCb>,
     on_auto_asr_end: Vec<AutoAsrEndCb>,
+    on_silence_timeout: Vec<SilenceTimeoutCb>,
     on_barge_action: Option<BargeActionCb>,
 }
 
@@ -105,6 +115,8 @@ impl VoiceSession {
         tts_provider: Arc<dyn TtsProvider>,
         asr_sample_rate: u32,
         tts_sample_rate: u32,
+        stable_duration_ms: u64,
+        silence_timeout_ms: u64,
     ) -> Self {
         let voice = options.voice.clone();
         let instructions = options.instructions.clone();
@@ -153,8 +165,17 @@ impl VoiceSession {
             asr_session_started: false,
             last_interim_text: String::new(),
             stable_since: None,
+            stable_duration_ms: if stable_duration_ms > 0 {
+                stable_duration_ms
+            } else {
+                DEFAULT_STABLE_DURATION_MS
+            },
             asr_end_at: None,
             ai_speech_start_at: None,
+            asr_started_at: None,
+            has_spoken: false,
+            silence_timeout_fired: false,
+            silence_timeout_ms,
             tts_buffer: String::new(),
             tts_send_index: 0,
             on_transcription: Vec::new(),
@@ -163,6 +184,7 @@ impl VoiceSession {
             on_audio_start: Vec::new(),
             on_llm_stream: Vec::new(),
             on_auto_asr_end: Vec::new(),
+            on_silence_timeout: Vec::new(),
             on_barge_action: None,
         };
 
@@ -216,6 +238,10 @@ impl VoiceSession {
 
     pub fn on_auto_asr_end(&mut self, cb: AutoAsrEndCb) {
         self.on_auto_asr_end.push(cb);
+    }
+
+    pub fn on_silence_timeout(&mut self, cb: SilenceTimeoutCb) {
+        self.on_silence_timeout.push(cb);
     }
 
     pub fn on_barge_action(&mut self, cb: BargeActionCb) {
@@ -282,6 +308,9 @@ impl VoiceSession {
         self.last_interim_text.clear();
         self.stable_since = None;
         self.asr_end_at = None;
+        self.asr_started_at = Some(std::time::Instant::now());
+        self.has_spoken = false;
+        self.silence_timeout_fired = false;
 
         if self.is_full_duplex {
             self.turn_manager.on_user_speech_start();
@@ -381,12 +410,49 @@ impl VoiceSession {
 
     /// 处理 ASR interim 结果：稳定性检测 + transcription 回调
     pub fn handle_asr_interim(&mut self, text: &str) {
+        // Silence timeout 已触发，丢弃后续所有 ASR 结果
+        if self.silence_timeout_fired {
+            return;
+        }
+
         // 通知 transcription 回调（interim）
         for cb in &self.on_transcription {
             cb(&self.session_id, text, Some("zh"), false);
         }
 
-        // 自动静默检测
+        // 空 interim 不参与稳定性检测：ASR 尚未识别出文字时不应触发 auto-endpoint
+        if text.is_empty() {
+            // 无语音输入超时：用户开启了 ASR 但一直没说话
+            if !self.has_spoken
+                && !self.silence_timeout_fired
+                && self.silence_timeout_ms > 0
+            {
+                let elapsed_ms = self
+                    .asr_started_at
+                    .map(|t| t.elapsed().as_millis() as u64)
+                    .unwrap_or(0);
+                if elapsed_ms >= self.silence_timeout_ms {
+                    self.silence_timeout_fired = true;
+                    tracing::info!(
+                        "[{}] Silence timeout (no speech for {}ms >= {}ms)",
+                        self.session_id,
+                        elapsed_ms,
+                        self.silence_timeout_ms
+                    );
+                    for cb in &self.on_silence_timeout {
+                        cb(&self.session_id);
+                    }
+                }
+            }
+            return;
+        }
+
+        // 首次收到非空 interim，标记用户已开始说话
+        if !self.has_spoken {
+            self.has_spoken = true;
+        }
+
+        // 自动静默检测：interim 文本不变超过阈值则认为用户停止说话
         if text == self.last_interim_text {
             if self.stable_since.is_none() {
                 self.stable_since = Some(std::time::Instant::now());
@@ -395,12 +461,12 @@ impl VoiceSession {
                 .stable_since
                 .map(|t| t.elapsed().as_millis() as u64)
                 .unwrap_or(0);
-            if elapsed_ms >= STABLE_DURATION_MS {
+            if elapsed_ms >= self.stable_duration_ms {
                 tracing::info!(
                     "[{}] Auto-endpoint detected (interim stable for {}ms >= {}ms)",
                     self.session_id,
                     elapsed_ms,
-                    STABLE_DURATION_MS
+                    self.stable_duration_ms
                 );
                 for cb in &self.on_auto_asr_end {
                     cb(&self.session_id);
@@ -868,6 +934,8 @@ mod tests {
             tts.clone(),
             16000,
             24000,
+            1200,
+            8000,
         )
         .await;
 
@@ -894,6 +962,8 @@ mod tests {
             tts.clone(),
             16000,
             24000,
+            1200,
+            8000,
         )
         .await;
 
@@ -919,6 +989,8 @@ mod tests {
             tts.clone(),
             16000,
             24000,
+            1200,
+            8000,
         )
         .await;
 

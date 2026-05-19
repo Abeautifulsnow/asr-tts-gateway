@@ -48,11 +48,15 @@ fn emit_to_socket<T: serde::Serialize>(
     }
 }
 
+/// 结束 ASR 会话并触发结果发送 + 关闭事件发送。ASR 结果无论 Socket.IO 是否在线都应当持久化到 Session 中，以便后续查询。
+/// 该函数会被多种 ASR 结束场景调用（本地自动结束、VAD 结束、用户手动结束等），因此需要兼顾不同场景下的 Socket.IO 可用性。
+/// `send_transcription` 控制是否将最终 ASR 文本发送给前端（silence timeout 场景不发送）。
 async fn finish_asr_and_emit(
     session: &Arc<Mutex<VoiceSession>>,
     io: &socketioxide::SocketIo,
     socket_id: &str,
     closed_event: &str,
+    send_transcription: bool,
 ) {
     let (asr, sid) = {
         let mut guard = session.lock().await;
@@ -75,24 +79,26 @@ async fn finish_asr_and_emit(
 
     if let Some(ns) = io.of("/audio") {
         if let Some(socket) = parse_socket_id(socket_id).and_then(|s| ns.get_socket(s)) {
-            match &result {
-                Ok(r) => {
-                    socket
-                        .emit(
-                            "transcription",
-                            &serde_json::json!({
-                                "sessionId": sid,
-                                "text": r.text,
-                                "language": r.language,
-                                "isFinal": true,
-                            }),
-                        )
-                        .ok();
-                }
-                Err(e) => {
-                    socket
-                        .emit("error", &crate::error::SocketError::from(e))
-                        .ok();
+            if send_transcription {
+                match &result {
+                    Ok(r) => {
+                        socket
+                            .emit(
+                                "transcription",
+                                &serde_json::json!({
+                                    "sessionId": sid,
+                                    "text": r.text,
+                                    "language": r.language,
+                                    "isFinal": true,
+                                }),
+                            )
+                            .ok();
+                    }
+                    Err(e) => {
+                        socket
+                            .emit("error", &crate::error::SocketError::from(e))
+                            .ok();
+                    }
                 }
             }
             socket
@@ -188,6 +194,8 @@ impl SessionManager {
                 tts,
                 config.asr_sample_rate,
                 config.tts_sample_rate,
+                config.asr_stable_duration_ms,
+                config.asr_silence_timeout_ms,
             )
             .await,
         ));
@@ -427,7 +435,21 @@ impl SessionManager {
                 let socket_id = socket_id.clone();
                 let session = session_for_auto.clone();
                 spawn_logged("session_auto_asr_end", async move {
-                    finish_asr_and_emit(&session, &io, &socket_id, "asr-auto-ended").await;
+                    finish_asr_and_emit(&session, &io, &socket_id, "asr-auto-ended", true).await;
+                });
+            }));
+        }
+        {
+            let io = self.io.clone();
+            let socket_id = socket_id.to_string();
+            let session_for_silence = session.clone();
+            let mut guard = session.lock().await;
+            guard.on_silence_timeout(Box::new(move |_sid| {
+                let io = io.clone();
+                let socket_id = socket_id.clone();
+                let session = session_for_silence.clone();
+                spawn_logged("session_asr_silence_timeout", async move {
+                    finish_asr_and_emit(&session, &io, &socket_id, "asr-silence-timeout", false).await;
                 });
             }));
         }
@@ -483,7 +505,7 @@ impl SessionManager {
                     let socket_id = socket_id.clone();
                     let session = session_for_closed.clone();
                     spawn_logged("session_asr_closed", async move {
-                        finish_asr_and_emit(&session, &io, &socket_id, "asr-closed").await;
+                        finish_asr_and_emit(&session, &io, &socket_id, "asr-closed", true).await;
                     });
                 }))
                 .await
@@ -754,6 +776,8 @@ mod tests {
                 Arc::new(FakeTtsProvider),
                 16000,
                 24000,
+                1200,
+                8000,
             )
             .await,
         ))

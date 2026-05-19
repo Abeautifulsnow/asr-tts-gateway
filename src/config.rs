@@ -34,10 +34,13 @@ pub struct AppConfig {
     pub aliyun_asr_url: String,
     pub aliyun_tts_url: String,
     pub aliyun_tts_response_activity_timeout_ms: u64,
+    pub aliyun_asr_silence_duration_ms: u64,
 
     // Session
     pub max_concurrent_sessions: usize,
     pub session_idle_timeout_ms: u64,
+    pub asr_stable_duration_ms: u64,
+    pub asr_silence_timeout_ms: u64,
 
     // Audio
     pub asr_sample_rate: u32,
@@ -299,6 +302,8 @@ struct AliyunConfig {
     tts_url: String,
     #[serde(default = "default_aliyun_tts_response_activity_timeout_ms")]
     tts_response_activity_timeout_ms: u64,
+    #[serde(default = "default_aliyun_asr_silence_duration_ms")]
+    asr_silence_duration_ms: u64,
 }
 
 impl Default for AliyunConfig {
@@ -310,6 +315,7 @@ impl Default for AliyunConfig {
             asr_url: default_aliyun_url(),
             tts_url: default_aliyun_url(),
             tts_response_activity_timeout_ms: default_aliyun_tts_response_activity_timeout_ms(),
+            asr_silence_duration_ms: default_aliyun_asr_silence_duration_ms(),
         }
     }
 }
@@ -321,6 +327,10 @@ struct SessionConfig {
     max_concurrent_sessions: usize,
     #[serde(default = "default_session_idle_timeout_ms")]
     idle_timeout_ms: u64,
+    #[serde(default = "default_asr_stable_duration_ms")]
+    asr_stable_duration_ms: u64,
+    #[serde(default = "default_asr_silence_timeout_ms")]
+    asr_silence_timeout_ms: u64,
 }
 
 impl Default for SessionConfig {
@@ -328,6 +338,8 @@ impl Default for SessionConfig {
         Self {
             max_concurrent_sessions: default_max_concurrent_sessions(),
             idle_timeout_ms: default_session_idle_timeout_ms(),
+            asr_stable_duration_ms: default_asr_stable_duration_ms(),
+            asr_silence_timeout_ms: default_asr_silence_timeout_ms(),
         }
     }
 }
@@ -418,12 +430,24 @@ fn default_aliyun_tts_response_activity_timeout_ms() -> u64 {
     15_000
 }
 
+fn default_aliyun_asr_silence_duration_ms() -> u64 {
+    1200
+}
+
 fn default_max_concurrent_sessions() -> usize {
     50
 }
 
 fn default_session_idle_timeout_ms() -> u64 {
     30000
+}
+
+fn default_asr_stable_duration_ms() -> u64 {
+    1200
+}
+
+fn default_asr_silence_timeout_ms() -> u64 {
+    8000
 }
 
 fn default_asr_sample_rate() -> u32 {
@@ -479,9 +503,12 @@ impl From<YamlConfig> for AppConfig {
             aliyun_asr_url: value.aliyun.asr_url,
             aliyun_tts_url: value.aliyun.tts_url,
             aliyun_tts_response_activity_timeout_ms: value.aliyun.tts_response_activity_timeout_ms,
+            aliyun_asr_silence_duration_ms: value.aliyun.asr_silence_duration_ms,
 
             max_concurrent_sessions: value.session.max_concurrent_sessions,
             session_idle_timeout_ms: value.session.idle_timeout_ms,
+            asr_stable_duration_ms: value.session.asr_stable_duration_ms,
+            asr_silence_timeout_ms: value.session.asr_silence_timeout_ms,
 
             asr_sample_rate: value.audio.asr_sample_rate,
             tts_sample_rate: value.audio.tts_sample_rate,
@@ -589,9 +616,12 @@ aliyun:
   asr_url: wss://asr.example.test
   tts_url: wss://tts.example.test
   tts_response_activity_timeout_ms: 12345
+  asr_silence_duration_ms: 800
 session:
   max_concurrent_sessions: 3
   idle_timeout_ms: 4000
+  asr_stable_duration_ms: 900
+  asr_silence_timeout_ms: 5000
 audio:
   asr_sample_rate: 8000
   tts_sample_rate: 22050
@@ -614,6 +644,9 @@ audio:
         assert_eq!(config.session_idle_timeout_ms, 4000);
         assert_eq!(config.tts_sample_rate, 22050);
         assert_eq!(config.aliyun_tts_response_activity_timeout_ms, 12_345);
+        assert_eq!(config.aliyun_asr_silence_duration_ms, 800);
+        assert_eq!(config.asr_stable_duration_ms, 900);
+        assert_eq!(config.asr_silence_timeout_ms, 5000);
     }
 
     #[test]
@@ -630,6 +663,9 @@ audio:
         assert_eq!(config.log_retention.max_files, 7);
         assert_eq!(config.vllm_ws_base_url, "");
         assert_eq!(config.asr_sample_rate, 16000);
+        assert_eq!(config.aliyun_asr_silence_duration_ms, 1200);
+        assert_eq!(config.asr_stable_duration_ms, 1200);
+        assert_eq!(config.asr_silence_timeout_ms, 8000);
     }
 
     #[test]

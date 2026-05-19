@@ -43,10 +43,16 @@ aliyun:
   tts_url: wss://dashscope.aliyuncs.com/api-ws/v1/realtime
   # Fail the current sentence if no TTS response activity arrives after commit within this window.
   tts_response_activity_timeout_ms: 15000
+  # Aliyun server-side VAD silence detection threshold (ms). Higher = less likely to cut mid-sentence, but longer delay after you stop speaking.
+  asr_silence_duration_ms: 1200
 
 session:
   max_concurrent_sessions: 20
   idle_timeout_ms: 60000
+  # Local interim stability detection threshold (ms). If interim text doesn't change for this long, auto-endpoint is triggered.
+  asr_stable_duration_ms: 1200
+  # No-speech timeout (ms). If user starts ASR but never speaks within this window, the session ends and frontend is notified via "asr-silence-timeout".
+  asr_silence_timeout_ms: 8000
 
 audio:
   # Keep provider-compatible sample rates unless a provider contract changes.
