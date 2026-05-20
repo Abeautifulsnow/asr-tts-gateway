@@ -14,11 +14,17 @@ pub struct BargeInConfig {
     pub cooldown_ms: u64,
 }
 
+/// Default RMS energy below which a PCM frame is treated as silence by
+/// [`BargeInDetector`]. Exposed so the ASR silence-timeout heuristic in
+/// `voice_session` can derive its own threshold from this baseline instead of
+/// hard-coding a sibling magic number.
+pub const DEFAULT_SILENCE_THRESHOLD: f32 = 0.01;
+
 impl Default for BargeInConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            silence_threshold: 0.01,
+            silence_threshold: DEFAULT_SILENCE_THRESHOLD,
             min_speech_duration_ms: 100,
             cooldown_ms: 1000,
         }
@@ -49,7 +55,7 @@ impl BargeInDetector {
             return false;
         }
 
-        let energy = self.calculate_energy(audio);
+        let energy = calculate_pcm_energy(audio);
         if energy > self.config.silence_threshold {
             let now = Instant::now();
             if self.speech_start_time.is_none() {
@@ -86,25 +92,6 @@ impl BargeInDetector {
         true
     }
 
-    fn calculate_energy(&self, audio: &[u8]) -> f32 {
-        if audio.is_empty() {
-            return 0.0;
-        }
-        // PCM 16-bit → samples
-        let samples: Vec<i16> = audio
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]))
-            .collect();
-
-        if samples.is_empty() {
-            return 0.0;
-        }
-
-        let sum: f64 = samples.iter().map(|&s| (s as f64).powi(2)).sum();
-        let rms = (sum / samples.len() as f64).sqrt();
-        (rms / 32768.0).min(1.0) as f32
-    }
-
     pub fn activate(&mut self) {
         self.is_active = true;
         self.speech_start_time = None;
@@ -125,4 +112,23 @@ impl BargeInDetector {
     pub fn on_barge_in(&mut self, callback: Box<dyn Fn() + Send + Sync>) {
         self.on_barge_in = Some(callback);
     }
+}
+
+/// RMS energy of a little-endian PCM 16-bit buffer, normalised to [0.0, 1.0].
+/// Shared between barge-in detection and ASR silence-timeout speech detection
+/// so vLLM (HTTP batch) sessions can also tell whether the user is speaking.
+pub fn calculate_pcm_energy(audio: &[u8]) -> f32 {
+    if audio.is_empty() {
+        return 0.0;
+    }
+    let samples: Vec<i16> = audio
+        .chunks_exact(2)
+        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum: f64 = samples.iter().map(|&s| (s as f64).powi(2)).sum();
+    let rms = (sum / samples.len() as f64).sqrt();
+    (rms / 32768.0).min(1.0) as f32
 }

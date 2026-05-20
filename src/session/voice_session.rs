@@ -3,7 +3,7 @@
 /// 全双工增强：ASR + TTS 并行、Barge-in 打断、话轮管理、延迟监控
 use std::sync::{Arc, LazyLock};
 
-use super::barge_in::BargeInDetector;
+use super::barge_in::{calculate_pcm_energy, BargeInDetector, DEFAULT_SILENCE_THRESHOLD};
 use super::turn_taking::TurnTakingManager;
 use super::types::*;
 use crate::providers::{
@@ -16,6 +16,15 @@ const DEFAULT_STABLE_DURATION_MS: u64 = 1200;
 
 /// 强制分割时句子的最小长度（字符数），低于此值不触发边界分割
 const MIN_FORCE_SPLIT_CHARS: usize = 5;
+
+/// PCM energy threshold above which `append_audio` considers the frame to
+/// contain speech for the purpose of `asr_silence_timeout_ms`.
+///
+/// Derived from [`DEFAULT_SILENCE_THRESHOLD`] so the relationship "speech
+/// detection sits slightly above barge-in's silence floor" is encoded in the
+/// code rather than maintained as two independent magic numbers — if the
+/// barge-in floor is raised, the silence-timeout floor follows automatically.
+const SPEECH_ENERGY_THRESHOLD: f32 = DEFAULT_SILENCE_THRESHOLD * 1.5;
 
 static RE_TABLE: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"\|[^\n]*\|").expect("valid table regex"));
@@ -330,6 +339,16 @@ impl VoiceSession {
             return;
         }
         self.asr_audio_buffer.extend_from_slice(audio);
+
+        // Provider-agnostic speech detection so vLLM (HTTP batch, no interim
+        // events) also honours `asr_silence_timeout_ms`.
+        if !self.silence_timeout_fired {
+            if !self.has_spoken && calculate_pcm_energy(audio) > SPEECH_ENERGY_THRESHOLD {
+                self.has_spoken = true;
+            }
+            self.check_silence_timeout();
+        }
+
         self.touch();
     }
 
@@ -423,27 +442,7 @@ impl VoiceSession {
         // 空 interim 不参与稳定性检测：ASR 尚未识别出文字时不应触发 auto-endpoint
         if text.is_empty() {
             // 无语音输入超时：用户开启了 ASR 但一直没说话
-            if !self.has_spoken
-                && !self.silence_timeout_fired
-                && self.silence_timeout_ms > 0
-            {
-                let elapsed_ms = self
-                    .asr_started_at
-                    .map(|t| t.elapsed().as_millis() as u64)
-                    .unwrap_or(0);
-                if elapsed_ms >= self.silence_timeout_ms {
-                    self.silence_timeout_fired = true;
-                    tracing::info!(
-                        "[{}] Silence timeout (no speech for {}ms >= {}ms)",
-                        self.session_id,
-                        elapsed_ms,
-                        self.silence_timeout_ms
-                    );
-                    for cb in &self.on_silence_timeout {
-                        cb(&self.session_id);
-                    }
-                }
-            }
+            self.check_silence_timeout();
             return;
         }
 
@@ -476,6 +475,36 @@ impl VoiceSession {
         } else {
             self.stable_since = None;
             self.last_interim_text = text.to_string();
+        }
+    }
+
+    /// 用户开了 ASR 但一直没说话时触发 `on_silence_timeout`。Provider-agnostic：
+    /// 调用方既可以来自 `append_audio`（vLLM 批量模式靠 PCM 能量判断），
+    /// 也可以来自 `handle_asr_interim` 收到空 interim 时（Aliyun 流式模式）。
+    fn check_silence_timeout(&mut self) {
+        if self.silence_timeout_fired
+            || self.has_spoken
+            || self.silence_timeout_ms == 0
+            || !self.is_asr_active
+        {
+            return;
+        }
+        let elapsed_ms = self
+            .asr_started_at
+            .map(|t| t.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        if elapsed_ms < self.silence_timeout_ms {
+            return;
+        }
+        self.silence_timeout_fired = true;
+        tracing::info!(
+            "[{}] Silence timeout (no speech for {}ms >= {}ms)",
+            self.session_id,
+            elapsed_ms,
+            self.silence_timeout_ms
+        );
+        for cb in &self.on_silence_timeout {
+            cb(&self.session_id);
         }
     }
 
@@ -1003,5 +1032,139 @@ mod tests {
         assert!(session.tts_buffer.is_empty());
         assert_eq!(session.tts_send_index, 0);
         assert_eq!(session.status, IDLE);
+    }
+
+    fn silent_pcm_frame() -> Vec<u8> {
+        // 320 samples of true silence — vLLM batch mode just buffers audio and
+        // never produces interim events, so the timeout must fire from
+        // append_audio alone.
+        vec![0u8; 640]
+    }
+
+    fn speech_pcm_frame() -> Vec<u8> {
+        // 320 samples of a ±3000 square wave.
+        // RMS ≈ 3000 / 32768 ≈ 0.0916, well above SPEECH_ENERGY_THRESHOLD (0.015).
+        let mut out = Vec::with_capacity(640);
+        for i in 0..320 {
+            let sample: i16 = if i % 2 == 0 { 3000 } else { -3000 };
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+        out
+    }
+
+    async fn silence_timeout_session(silence_timeout_ms: u64) -> (VoiceSession, Arc<AtomicUsize>) {
+        let fired = Arc::new(AtomicUsize::new(0));
+        let mut session = VoiceSession::new(
+            "s1".to_string(),
+            start_options(),
+            Arc::new(FakeAsrProvider),
+            Arc::new(FakeTtsProvider::default()),
+            16000,
+            24000,
+            1200,
+            silence_timeout_ms,
+        )
+        .await;
+        let counter = fired.clone();
+        session.on_silence_timeout(Box::new(move |_sid| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+        (session, fired)
+    }
+
+    #[tokio::test]
+    async fn append_audio_fires_silence_timeout_without_interim_events() {
+        let (mut session, fired) = silence_timeout_session(50).await;
+        session.start_asr();
+        // Backdate asr_started_at so the threshold is already exceeded.
+        session.asr_started_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(120));
+
+        session.append_audio(&silent_pcm_frame());
+
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+        assert!(session.silence_timeout_fired);
+        // Guard against future regressions that route this back through the
+        // interim path: the vLLM-equivalent fixture must never have produced
+        // an interim event for the timeout to be considered valid here.
+        assert!(session.last_interim_text.is_empty());
+        assert!(session.stable_since.is_none());
+    }
+
+    #[tokio::test]
+    async fn append_audio_with_speech_energy_cancels_silence_timeout() {
+        let (mut session, fired) = silence_timeout_session(50).await;
+        session.start_asr();
+        session.asr_started_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(120));
+
+        session.append_audio(&speech_pcm_frame());
+
+        assert_eq!(fired.load(Ordering::SeqCst), 0);
+        assert!(session.has_spoken);
+        assert!(!session.silence_timeout_fired);
+    }
+
+    #[tokio::test]
+    async fn append_audio_below_silence_timeout_ms_does_not_fire() {
+        // Within the timeout window: no callback yet.
+        let (mut session, fired) = silence_timeout_session(5_000).await;
+        session.start_asr();
+        session.asr_started_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(100));
+
+        session.append_audio(&silent_pcm_frame());
+
+        assert_eq!(fired.load(Ordering::SeqCst), 0);
+        assert!(!session.silence_timeout_fired);
+    }
+
+    #[tokio::test]
+    async fn append_audio_with_silence_timeout_disabled_never_fires() {
+        // silence_timeout_ms == 0 disables the feature entirely.
+        let (mut session, fired) = silence_timeout_session(0).await;
+        session.start_asr();
+        session.asr_started_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
+
+        session.append_audio(&silent_pcm_frame());
+
+        assert_eq!(fired.load(Ordering::SeqCst), 0);
+        assert!(!session.silence_timeout_fired);
+    }
+
+    #[tokio::test]
+    async fn append_audio_before_start_asr_does_not_fire_silence_timeout() {
+        let (mut session, fired) = silence_timeout_session(50).await;
+        // Note: no start_asr() — is_asr_active is false.
+        session.append_audio(&silent_pcm_frame());
+
+        assert_eq!(fired.load(Ordering::SeqCst), 0);
+        assert!(!session.silence_timeout_fired);
+    }
+
+    #[tokio::test]
+    async fn start_asr_after_timeout_allows_another_silence_timeout() {
+        // Pins the contract that start_asr resets *all* silence-timeout state
+        // (has_spoken, silence_timeout_fired, asr_started_at). If a future
+        // refactor forgets one of these, the vLLM-mode safety net breaks
+        // silently for the second turn of a session.
+        let (mut session, fired) = silence_timeout_session(50).await;
+
+        session.start_asr();
+        session.asr_started_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(120));
+        session.append_audio(&silent_pcm_frame());
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+        session.end_asr();
+
+        session.start_asr();
+        assert!(!session.silence_timeout_fired);
+        assert!(!session.has_spoken);
+        session.asr_started_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(120));
+        session.append_audio(&silent_pcm_frame());
+
+        assert_eq!(fired.load(Ordering::SeqCst), 2);
     }
 }
