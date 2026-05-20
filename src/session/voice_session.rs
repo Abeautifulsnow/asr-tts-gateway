@@ -3,7 +3,7 @@
 /// 全双工增强：ASR + TTS 并行、Barge-in 打断、话轮管理、延迟监控
 use std::sync::{Arc, LazyLock};
 
-use super::barge_in::{calculate_pcm_energy, BargeInDetector, DEFAULT_SILENCE_THRESHOLD};
+use super::barge_in::BargeInDetector;
 use super::turn_taking::TurnTakingManager;
 use super::types::*;
 use crate::providers::{
@@ -16,15 +16,6 @@ const DEFAULT_STABLE_DURATION_MS: u64 = 1200;
 
 /// 强制分割时句子的最小长度（字符数），低于此值不触发边界分割
 const MIN_FORCE_SPLIT_CHARS: usize = 5;
-
-/// PCM energy threshold above which `append_audio` considers the frame to
-/// contain speech for the purpose of `asr_silence_timeout_ms`.
-///
-/// Derived from [`DEFAULT_SILENCE_THRESHOLD`] so the relationship "speech
-/// detection sits slightly above barge-in's silence floor" is encoded in the
-/// code rather than maintained as two independent magic numbers — if the
-/// barge-in floor is raised, the silence-timeout floor follows automatically.
-const SPEECH_ENERGY_THRESHOLD: f32 = DEFAULT_SILENCE_THRESHOLD * 1.5;
 
 static RE_TABLE: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"\|[^\n]*\|").expect("valid table regex"));
@@ -340,14 +331,14 @@ impl VoiceSession {
         }
         self.asr_audio_buffer.extend_from_slice(audio);
 
-        // Provider-agnostic speech detection so vLLM (HTTP batch, no interim
-        // events) also honours `asr_silence_timeout_ms`.
-        if !self.silence_timeout_fired {
-            if !self.has_spoken && calculate_pcm_energy(audio) > SPEECH_ENERGY_THRESHOLD {
-                self.has_spoken = true;
-            }
-            self.check_silence_timeout();
-        }
+        // Provider-agnostic safety net: drive the silence timeout from every
+        // audio frame so vLLM (HTTP batch, no interim events) also honours
+        // `asr_silence_timeout_ms`. `has_spoken` is intentionally NOT set from
+        // PCM energy here — open-mic background noise would otherwise silently
+        // cancel the timeout on Aliyun too. The flag stays driven by a real
+        // non-empty interim transcript (Aliyun) or remains false for the
+        // lifetime of a vLLM turn (no interim → elapsed wins).
+        self.check_silence_timeout();
 
         self.touch();
     }
@@ -1092,7 +1083,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn append_audio_with_speech_energy_cancels_silence_timeout() {
+    async fn append_audio_with_speech_energy_does_not_cancel_silence_timeout() {
+        // After removing energy-based has_spoken logic, append_audio no longer
+        // cancels the silence timeout — only a real non-empty interim transcript
+        // can do that. This test documents the new contract and prevents future
+        // regressions that re-introduce PCM-energy speech detection here.
         let (mut session, fired) = silence_timeout_session(50).await;
         session.start_asr();
         session.asr_started_at =
@@ -1100,9 +1095,10 @@ mod tests {
 
         session.append_audio(&speech_pcm_frame());
 
-        assert_eq!(fired.load(Ordering::SeqCst), 0);
-        assert!(session.has_spoken);
-        assert!(!session.silence_timeout_fired);
+        // Timeout fires because has_spoken remains false (no interim text)
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+        assert!(!session.has_spoken);
+        assert!(session.silence_timeout_fired);
     }
 
     #[tokio::test]
