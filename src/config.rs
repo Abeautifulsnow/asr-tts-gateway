@@ -23,6 +23,7 @@ pub struct AppConfig {
     pub vllm_base_url: String,
     pub vllm_asr_model: String,
     pub vllm_tts_model: String,
+    pub vllm_tts_voice: String,
     pub vllm_max_concurrent: usize,
     pub vllm_ws_base_url: String,
     pub vllm_ws_path: String,
@@ -31,6 +32,7 @@ pub struct AppConfig {
     pub dashscope_api_key: String,
     pub aliyun_asr_model: String,
     pub aliyun_tts_model: String,
+    pub aliyun_tts_voice: String,
     pub aliyun_asr_url: String,
     pub aliyun_tts_url: String,
     pub aliyun_tts_response_activity_timeout_ms: u64,
@@ -68,6 +70,33 @@ pub enum ConfigError {
         path: PathBuf,
         source: serde_yaml::Error,
     },
+}
+
+fn mask_secret(s: &str) -> String {
+    if s.len() <= 8 {
+        "****".to_string()
+    } else {
+        format!(
+            "{}{}{}",
+            &s[..4],
+            "*".repeat(s.len() - 8),
+            &s[s.len() - 4..]
+        )
+    }
+}
+
+impl fmt::Display for AppConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "AppConfig {{ port: {}, voice_mode: {}, vllm_tts_voice: {}, aliyun_tts_voice: {}, dashscope_api_key: {} }}",
+            self.port,
+            self.voice_mode,
+            self.vllm_tts_voice,
+            self.aliyun_tts_voice,
+            mask_secret(&self.dashscope_api_key),
+        )
+    }
 }
 
 impl fmt::Display for ConfigError {
@@ -266,6 +295,8 @@ struct VllmConfig {
     asr_model: String,
     #[serde(default = "default_vllm_tts_model")]
     tts_model: String,
+    #[serde(default = "default_vllm_tts_voice")]
+    tts_voice: String,
     #[serde(default = "default_vllm_max_concurrent")]
     max_concurrent: usize,
     #[serde(default)]
@@ -280,6 +311,7 @@ impl Default for VllmConfig {
             base_url: default_vllm_base_url(),
             asr_model: default_vllm_asr_model(),
             tts_model: default_vllm_tts_model(),
+            tts_voice: default_vllm_tts_voice(),
             max_concurrent: default_vllm_max_concurrent(),
             ws_base_url: None,
             ws_path: default_vllm_ws_path(),
@@ -296,6 +328,8 @@ struct AliyunConfig {
     asr_model: String,
     #[serde(default = "default_aliyun_tts_model")]
     tts_model: String,
+    #[serde(default = "default_aliyun_tts_voice")]
+    tts_voice: String,
     #[serde(default = "default_aliyun_url")]
     asr_url: String,
     #[serde(default = "default_aliyun_url")]
@@ -312,6 +346,7 @@ impl Default for AliyunConfig {
             dashscope_api_key: None,
             asr_model: default_aliyun_asr_model(),
             tts_model: default_aliyun_tts_model(),
+            tts_voice: default_aliyun_tts_voice(),
             asr_url: default_aliyun_url(),
             tts_url: default_aliyun_url(),
             tts_response_activity_timeout_ms: default_aliyun_tts_response_activity_timeout_ms(),
@@ -406,6 +441,10 @@ fn default_vllm_tts_model() -> String {
     "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice".to_string()
 }
 
+fn default_vllm_tts_voice() -> String {
+    "vivian".to_string()
+}
+
 fn default_vllm_max_concurrent() -> usize {
     50
 }
@@ -420,6 +459,10 @@ fn default_aliyun_asr_model() -> String {
 
 fn default_aliyun_tts_model() -> String {
     "qwen3-tts-instruct-flash-realtime".to_string()
+}
+
+fn default_aliyun_tts_voice() -> String {
+    "Cherry".to_string()
 }
 
 fn default_aliyun_url() -> String {
@@ -492,6 +535,7 @@ impl From<YamlConfig> for AppConfig {
             vllm_base_url: value.vllm.base_url,
             vllm_asr_model: value.vllm.asr_model,
             vllm_tts_model: value.vllm.tts_model,
+            vllm_tts_voice: value.vllm.tts_voice,
             vllm_max_concurrent: value.vllm.max_concurrent,
             vllm_ws_base_url: normalize_optional_string(value.vllm.ws_base_url).unwrap_or_default(),
             vllm_ws_path: value.vllm.ws_path,
@@ -500,6 +544,7 @@ impl From<YamlConfig> for AppConfig {
                 .unwrap_or_default(),
             aliyun_asr_model: value.aliyun.asr_model,
             aliyun_tts_model: value.aliyun.tts_model,
+            aliyun_tts_voice: value.aliyun.tts_voice,
             aliyun_asr_url: value.aliyun.asr_url,
             aliyun_tts_url: value.aliyun.tts_url,
             aliyun_tts_response_activity_timeout_ms: value.aliyun.tts_response_activity_timeout_ms,
@@ -606,6 +651,7 @@ vllm:
   base_url: http://vllm:8000
   asr_model: asr-model
   tts_model: tts-model
+  tts_voice: vllm-voice
   max_concurrent: 7
   ws_base_url: ws://vllm:8000
   ws_path: /stream
@@ -613,6 +659,7 @@ aliyun:
   dashscope_api_key: test-key
   asr_model: aliyun-asr
   tts_model: aliyun-tts
+  tts_voice: aliyun-voice
   asr_url: wss://asr.example.test
   tts_url: wss://tts.example.test
   tts_response_activity_timeout_ms: 12345
@@ -638,8 +685,10 @@ audio:
         assert_eq!(config.log_rotation.max_size_bytes, 100 * 1024 * 1024);
         assert_eq!(config.log_retention.max_age_days, 7);
         assert_eq!(config.log_retention.max_files, 7);
+        assert_eq!(config.vllm_tts_voice, "vllm-voice");
         assert_eq!(config.vllm_max_concurrent, 7);
         assert_eq!(config.vllm_ws_base_url, "ws://vllm:8000");
+        assert_eq!(config.aliyun_tts_voice, "aliyun-voice");
         assert_eq!(config.aliyun_asr_url, "wss://asr.example.test");
         assert_eq!(config.session_idle_timeout_ms, 4000);
         assert_eq!(config.tts_sample_rate, 22050);
@@ -661,6 +710,8 @@ audio:
         assert_eq!(config.log_rotation.max_size_bytes, 100 * 1024 * 1024);
         assert_eq!(config.log_retention.max_age_days, 7);
         assert_eq!(config.log_retention.max_files, 7);
+        assert_eq!(config.vllm_tts_voice, "vivian");
+        assert_eq!(config.aliyun_tts_voice, "Cherry");
         assert_eq!(config.vllm_ws_base_url, "");
         assert_eq!(config.asr_sample_rate, 16000);
         assert_eq!(config.aliyun_asr_silence_duration_ms, 1200);
@@ -806,6 +857,8 @@ vllm:
         assert_eq!(config.allowed_origins, vec!["http://localhost:3000"]);
         assert_eq!(config.vllm_max_concurrent, 2);
         assert_eq!(config.vllm_base_url, "http://localhost:8000");
+        assert_eq!(config.vllm_tts_voice, "vivian");
+        assert_eq!(config.aliyun_tts_voice, "Cherry");
         assert_eq!(
             config.aliyun_tts_url,
             "wss://dashscope.aliyuncs.com/api-ws/v1/realtime"

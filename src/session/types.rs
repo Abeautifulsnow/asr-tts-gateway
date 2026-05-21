@@ -11,8 +11,9 @@ pub const SPEAKING: SessionStatus = "speaking";
 pub struct StartSessionOptions {
     #[serde(rename = "userId", default = "default_user_id")]
     pub user_id: String,
-    #[serde(default = "default_voice")]
-    pub voice: String,
+    /// Optional frontend voice override. Missing/blank values use the active provider's configured default voice.
+    #[serde(default)]
+    pub voice: Option<String>,
     #[serde(default)]
     pub instructions: Option<String>,
     #[serde(default = "default_language")]
@@ -27,10 +28,6 @@ pub struct StartSessionOptions {
 
 fn default_user_id() -> String {
     "anonymous".to_string()
-}
-
-fn default_voice() -> String {
-    "vivian".to_string()
 }
 
 fn default_language() -> String {

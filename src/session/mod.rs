@@ -5,7 +5,7 @@ pub mod types;
 pub mod voice_session;
 
 pub use types::*;
-pub use voice_session::VoiceSession;
+pub use voice_session::{VoiceSession, VoiceSessionConfig};
 
 use crate::socket::AudioChunkEvent;
 use dashmap::DashMap;
@@ -32,6 +32,13 @@ fn parse_socket_id(socket_id: &str) -> Option<Sid> {
             tracing::warn!("Invalid Socket.IO sid `{socket_id}`: {e}");
             None
         }
+    }
+}
+
+fn default_tts_voice_for_mode(config: &crate::config::AppConfig) -> &str {
+    match config.voice_mode.as_str() {
+        "aliyun" => &config.aliyun_tts_voice,
+        _ => &config.vllm_tts_voice,
     }
 }
 
@@ -192,10 +199,13 @@ impl SessionManager {
                 options,
                 asr,
                 tts,
-                config.asr_sample_rate,
-                config.tts_sample_rate,
-                config.asr_stable_duration_ms,
-                config.asr_silence_timeout_ms,
+                VoiceSessionConfig {
+                    asr_sample_rate: config.asr_sample_rate,
+                    tts_sample_rate: config.tts_sample_rate,
+                    default_tts_voice: default_tts_voice_for_mode(config).to_string(),
+                    stable_duration_ms: config.asr_stable_duration_ms,
+                    silence_timeout_ms: config.asr_silence_timeout_ms,
+                },
             )
             .await,
         ));
@@ -449,7 +459,8 @@ impl SessionManager {
                 let socket_id = socket_id.clone();
                 let session = session_for_silence.clone();
                 spawn_logged("session_asr_silence_timeout", async move {
-                    finish_asr_and_emit(&session, &io, &socket_id, "asr-silence-timeout", false).await;
+                    finish_asr_and_emit(&session, &io, &socket_id, "asr-silence-timeout", false)
+                        .await;
                 });
             }));
         }
@@ -758,7 +769,7 @@ mod tests {
     fn start_options() -> StartSessionOptions {
         StartSessionOptions {
             user_id: "u1".to_string(),
-            voice: "vivian".to_string(),
+            voice: Some("vivian".to_string()),
             instructions: None,
             language: "Auto".to_string(),
             task_type: None,
@@ -774,13 +785,59 @@ mod tests {
                 start_options(),
                 Arc::new(FakeAsrProvider),
                 Arc::new(FakeTtsProvider),
-                16000,
-                24000,
-                1200,
-                8000,
+                VoiceSessionConfig {
+                    asr_sample_rate: 16000,
+                    tts_sample_rate: 24000,
+                    default_tts_voice: "vivian".to_string(),
+                    stable_duration_ms: 1200,
+                    silence_timeout_ms: 8000,
+                },
             )
             .await,
         ))
+    }
+
+    #[test]
+    fn default_tts_voice_follows_active_provider_mode() {
+        let config = AppConfig::from_yaml_str(
+            r#"
+server:
+  voice_mode: aliyun
+vllm:
+  tts_voice: vllm-default
+aliyun:
+  tts_voice: aliyun-default
+"#,
+        )
+        .expect("parse config");
+        assert_eq!(default_tts_voice_for_mode(&config), "aliyun-default");
+
+        let config = AppConfig::from_yaml_str(
+            r#"
+server:
+  voice_mode: vllm
+vllm:
+  tts_voice: vllm-default
+aliyun:
+  tts_voice: aliyun-default
+"#,
+        )
+        .expect("parse config");
+        assert_eq!(default_tts_voice_for_mode(&config), "vllm-default");
+
+        // Unknown voice_mode falls back to vLLM voice (matches ProviderFactory's default branch).
+        let config = AppConfig::from_yaml_str(
+            r#"
+server:
+  voice_mode: unknown
+vllm:
+  tts_voice: vllm-default
+aliyun:
+  tts_voice: aliyun-default
+"#,
+        )
+        .expect("parse config");
+        assert_eq!(default_tts_voice_for_mode(&config), "vllm-default");
     }
 
     async fn enter_create_critical_section(

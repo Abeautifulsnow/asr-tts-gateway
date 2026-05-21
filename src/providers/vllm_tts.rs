@@ -113,7 +113,7 @@ impl VllmTtsProvider {
                 ws: None,
                 is_connected: false,
                 is_connecting: false,
-                current_voice: "vivian".to_string(),
+                current_voice: config.vllm_tts_voice.clone(),
                 current_instructions: String::new(),
                 task_type: "CustomVoice".to_string(),
                 language: "Auto".to_string(),

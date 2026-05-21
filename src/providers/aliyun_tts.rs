@@ -96,7 +96,7 @@ impl AliyunTtsProvider {
                 ws: None,
                 is_ready: false,
                 is_sending: false,
-                current_voice: "Cherry".to_string(),
+                current_voice: config.aliyun_tts_voice.clone(),
                 current_instructions: String::new(),
                 sample_rate: 24000,
                 config_generation: 0,

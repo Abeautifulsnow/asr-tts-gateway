@@ -260,7 +260,8 @@ fn init_logging(config: &AppConfig) -> io::Result<()> {
 async fn main() {
     let config = AppConfig::load().expect("Failed to load configuration");
     init_logging(&config).expect("Failed to initialize logging");
-    tracing::info!("Config: mode={}, port={}", config.voice_mode, config.port);
+    tracing::info!("Config: {config}");
+    tracing::info!("Logging initialized");
     if let Some(log_file) = config.log_file.as_deref() {
         tracing::info!("File logging enabled: {log_file}");
     }

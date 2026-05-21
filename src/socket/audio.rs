@@ -25,6 +25,7 @@ pub async fn handle_connection(socket: SocketRef, session_mgr: Arc<SessionManage
                 let sm = sm.clone();
                 let conn_socket_id = conn_socket_id.clone();
                 async move {
+                    tracing::debug!("[{conn_socket_id}] session.start params: {data}");
                     let session_id = data
                         .get("sessionId")
                         .and_then(|v| v.as_str())

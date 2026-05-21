@@ -38,6 +38,14 @@ static RE_DECIMAL: LazyLock<regex::Regex> =
 static RE_SPACE: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"\s+").expect("valid whitespace regex"));
 
+fn resolve_tts_voice(requested_voice: Option<&str>, default_tts_voice: &str) -> String {
+    requested_voice
+        .map(str::trim)
+        .filter(|voice| !voice.is_empty())
+        .unwrap_or(default_tts_voice)
+        .to_string()
+}
+
 // ── 回调类型 ─────────────────────────────────────────────────
 type TranscriptionCb = Box<dyn Fn(&str, &str, Option<&str>, bool) + Send + Sync>;
 type TurnStateCb = Box<dyn Fn(&str, &TurnState) + Send + Sync>;
@@ -47,6 +55,15 @@ type LlmStreamCb = Box<dyn Fn(&str, &str, bool) + Send + Sync>;
 type AutoAsrEndCb = Box<dyn Fn(&str) + Send + Sync>;
 type SilenceTimeoutCb = Box<dyn Fn(&str) + Send + Sync>;
 type BargeActionCb = Box<dyn Fn() + Send + Sync>;
+
+#[derive(Debug, Clone)]
+pub struct VoiceSessionConfig {
+    pub asr_sample_rate: u32,
+    pub tts_sample_rate: u32,
+    pub default_tts_voice: String,
+    pub stable_duration_ms: u64,
+    pub silence_timeout_ms: u64,
+}
 
 pub struct VoiceSession {
     pub session_id: String,
@@ -113,19 +130,16 @@ impl VoiceSession {
         options: StartSessionOptions,
         asr_provider: Arc<dyn AsrProvider>,
         tts_provider: Arc<dyn TtsProvider>,
-        asr_sample_rate: u32,
-        tts_sample_rate: u32,
-        stable_duration_ms: u64,
-        silence_timeout_ms: u64,
+        config: VoiceSessionConfig,
     ) -> Self {
-        let voice = options.voice.clone();
+        let voice = resolve_tts_voice(options.voice.as_deref(), &config.default_tts_voice);
         let instructions = options.instructions.clone();
 
         // 配置 ASR provider
         asr_provider
             .configure(&AsrSessionConfig {
                 language: options.language.clone(),
-                sample_rate: asr_sample_rate,
+                sample_rate: config.asr_sample_rate,
             })
             .await
             .unwrap_or_else(|e| tracing::warn!("[{session_id}] ASR configure failed: {e}"));
@@ -139,7 +153,7 @@ impl VoiceSession {
                 language: options.language.clone(),
                 ref_audio: options.ref_audio.clone(),
                 ref_text: options.ref_text.clone(),
-                sample_rate: tts_sample_rate,
+                sample_rate: config.tts_sample_rate,
             })
             .await
             .unwrap_or_else(|e| tracing::warn!("[{session_id}] TTS configure failed: {e}"));
@@ -165,8 +179,8 @@ impl VoiceSession {
             asr_session_started: false,
             last_interim_text: String::new(),
             stable_since: None,
-            stable_duration_ms: if stable_duration_ms > 0 {
-                stable_duration_ms
+            stable_duration_ms: if config.stable_duration_ms > 0 {
+                config.stable_duration_ms
             } else {
                 DEFAULT_STABLE_DURATION_MS
             },
@@ -175,7 +189,7 @@ impl VoiceSession {
             asr_started_at: None,
             has_spoken: false,
             silence_timeout_fired: false,
-            silence_timeout_ms,
+            silence_timeout_ms: config.silence_timeout_ms,
             tts_buffer: String::new(),
             tts_send_index: 0,
             on_transcription: Vec::new(),
@@ -856,6 +870,7 @@ mod tests {
         stop_count: AtomicUsize,
         finish_count: AtomicUsize,
         fail_start: AtomicBool,
+        configured_voice: Mutex<Option<String>>,
         started: Mutex<Vec<(u32, String)>>,
     }
 
@@ -865,7 +880,8 @@ mod tests {
             Ok(())
         }
 
-        async fn configure(&self, _config: &TtsSessionConfig) -> ProviderResult<()> {
+        async fn configure(&self, config: &TtsSessionConfig) -> ProviderResult<()> {
+            *self.configured_voice.lock().await = Some(config.voice.clone());
             Ok(())
         }
 
@@ -910,13 +926,35 @@ mod tests {
     fn start_options() -> StartSessionOptions {
         StartSessionOptions {
             user_id: "u1".to_string(),
-            voice: "vivian".to_string(),
+            voice: Some("vivian".to_string()),
             instructions: None,
             language: "Auto".to_string(),
             task_type: None,
             ref_audio: None,
             ref_text: None,
         }
+    }
+
+    fn test_session_config(default_tts_voice: &str, silence_timeout_ms: u64) -> VoiceSessionConfig {
+        VoiceSessionConfig {
+            asr_sample_rate: 16000,
+            tts_sample_rate: 24000,
+            default_tts_voice: default_tts_voice.to_string(),
+            stable_duration_ms: 1200,
+            silence_timeout_ms,
+        }
+    }
+
+    #[test]
+    fn resolve_tts_voice_prefers_frontend_override() {
+        assert_eq!(resolve_tts_voice(Some("Cherry"), "vivian"), "Cherry");
+    }
+
+    #[test]
+    fn resolve_tts_voice_uses_default_when_missing_or_blank() {
+        assert_eq!(resolve_tts_voice(None, "Cherry"), "Cherry");
+        assert_eq!(resolve_tts_voice(Some(""), "Cherry"), "Cherry");
+        assert_eq!(resolve_tts_voice(Some("  "), "Cherry"), "Cherry");
     }
 
     #[test]
@@ -952,10 +990,7 @@ mod tests {
             start_options(),
             Arc::new(FakeAsrProvider),
             tts.clone(),
-            16000,
-            24000,
-            1200,
-            8000,
+            test_session_config("vivian", 8000),
         )
         .await;
 
@@ -973,6 +1008,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn constructor_uses_default_voice_when_frontend_omits_voice() {
+        let tts = Arc::new(FakeTtsProvider::default());
+        let session = VoiceSession::new(
+            "s1".to_string(),
+            StartSessionOptions {
+                voice: None,
+                ..start_options()
+            },
+            Arc::new(FakeAsrProvider),
+            tts.clone(),
+            test_session_config("Cherry", 8000),
+        )
+        .await;
+
+        assert_eq!(session.voice, "Cherry");
+        assert_eq!(tts.configured_voice.lock().await.as_deref(), Some("Cherry"));
+    }
+
+    #[tokio::test]
+    async fn constructor_uses_frontend_voice_when_present() {
+        let tts = Arc::new(FakeTtsProvider::default());
+        let session = VoiceSession::new(
+            "s1".to_string(),
+            StartSessionOptions {
+                voice: Some("Cherry".to_string()),
+                ..start_options()
+            },
+            Arc::new(FakeAsrProvider),
+            tts.clone(),
+            test_session_config("Maia", 8000),
+        )
+        .await;
+
+        assert_eq!(session.voice, "Cherry");
+        assert_eq!(tts.configured_voice.lock().await.as_deref(), Some("Cherry"));
+    }
+
+    #[tokio::test]
+    async fn constructor_allows_explicit_custom_frontend_voice_override() {
+        let tts = Arc::new(FakeTtsProvider::default());
+        let session = VoiceSession::new(
+            "s1".to_string(),
+            StartSessionOptions {
+                voice: Some("CustomVoice".to_string()),
+                ..start_options()
+            },
+            Arc::new(FakeAsrProvider),
+            tts.clone(),
+            test_session_config("Maia", 8000),
+        )
+        .await;
+
+        assert_eq!(session.voice, "CustomVoice");
+        assert_eq!(
+            tts.configured_voice.lock().await.as_deref(),
+            Some("CustomVoice")
+        );
+    }
+
+    #[tokio::test]
     async fn synthesize_single_sentence_finishes_tts_input() {
         let tts = Arc::new(FakeTtsProvider::default());
         let mut session = VoiceSession::new(
@@ -980,10 +1075,7 @@ mod tests {
             start_options(),
             Arc::new(FakeAsrProvider),
             tts.clone(),
-            16000,
-            24000,
-            1200,
-            8000,
+            test_session_config("vivian", 8000),
         )
         .await;
 
@@ -1007,10 +1099,7 @@ mod tests {
             start_options(),
             Arc::new(FakeAsrProvider),
             tts.clone(),
-            16000,
-            24000,
-            1200,
-            8000,
+            test_session_config("vivian", 8000),
         )
         .await;
 
@@ -1050,10 +1139,7 @@ mod tests {
             start_options(),
             Arc::new(FakeAsrProvider),
             Arc::new(FakeTtsProvider::default()),
-            16000,
-            24000,
-            1200,
-            silence_timeout_ms,
+            test_session_config("vivian", silence_timeout_ms),
         )
         .await;
         let counter = fired.clone();

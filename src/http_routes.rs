@@ -98,12 +98,14 @@ async fn diagnose(State(state): State<AppState>) -> impl IntoResponse {
                 "baseUrl": config.vllm_base_url,
                 "asrModel": config.vllm_asr_model,
                 "ttsModel": config.vllm_tts_model,
+                "ttsVoice": config.vllm_tts_voice,
                 "maxConcurrent": config.vllm_max_concurrent,
             },
             "aliyun": {
                 "apiKey": if config.dashscope_api_key.is_empty() { "" } else { "***" },
                 "asrModel": config.aliyun_asr_model,
                 "ttsModel": config.aliyun_tts_model,
+                "ttsVoice": config.aliyun_tts_voice,
             },
             "session": {
                 "maxConcurrent": config.max_concurrent_sessions,
