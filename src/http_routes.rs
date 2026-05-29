@@ -95,7 +95,8 @@ async fn diagnose(State(state): State<AppState>) -> impl IntoResponse {
         "config": {
             "mode": state.factory.current_mode(),
             "vllm": {
-                "baseUrl": config.vllm_base_url,
+                "asrBaseUrl": config.vllm_asr_base_url,
+                "ttsBaseUrl": config.vllm_tts_base_url,
                 "asrModel": config.vllm_asr_model,
                 "ttsModel": config.vllm_tts_model,
                 "ttsVoice": config.vllm_tts_voice,
@@ -118,7 +119,7 @@ async fn diagnose(State(state): State<AppState>) -> impl IntoResponse {
 
 async fn tts_info() -> impl IntoResponse {
     Json(serde_json::json!({
-        "message": "TTS is provided via WebSocket. Connect to /audio namespace.",
+        "message": "TTS is available via WebSocket (/audio namespace) and HTTP (POST /v1/audio/speech).",
         "modes": ["CustomVoice", "VoiceDesign", "Base"],
         "voices": {
             "CustomVoice": ["vivian", "ryan", "aiden"],

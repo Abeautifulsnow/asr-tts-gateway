@@ -10,7 +10,9 @@ use crate::providers::{AsrProvider, AsrResult, ProviderError, ProviderResult, Pr
 pub struct VllmAsrProvider {
     base_url: String,
     model: String,
+    api_key: String,
     client: reqwest::Client,
+    sample_rate: Mutex<u32>,
     stream_state: Mutex<StreamState>,
     state: Mutex<ProviderState>,
     limit: Arc<Semaphore>,
@@ -22,15 +24,46 @@ struct StreamState {
     audio_buffer: Vec<u8>,
 }
 
+/// Wrap raw 16-bit mono PCM bytes in a minimal WAV header.
+fn pcm_to_wav(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
+    let channels: u16 = 1;
+    let bits_per_sample: u16 = 16;
+    let byte_rate = sample_rate * u32::from(channels) * u32::from(bits_per_sample) / 8;
+    let block_align = channels * bits_per_sample / 8;
+    let data_size = pcm.len() as u32;
+    let riff_size = 36 + data_size;
+
+    let mut buf = Vec::with_capacity(44 + pcm.len());
+    buf.extend_from_slice(b"RIFF");
+    buf.extend_from_slice(&riff_size.to_le_bytes());
+    buf.extend_from_slice(b"WAVE");
+    // fmt sub-chunk
+    buf.extend_from_slice(b"fmt ");
+    buf.extend_from_slice(&16u32.to_le_bytes()); // sub-chunk size
+    buf.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    buf.extend_from_slice(&channels.to_le_bytes());
+    buf.extend_from_slice(&sample_rate.to_le_bytes());
+    buf.extend_from_slice(&byte_rate.to_le_bytes());
+    buf.extend_from_slice(&block_align.to_le_bytes());
+    buf.extend_from_slice(&bits_per_sample.to_le_bytes());
+    // data sub-chunk
+    buf.extend_from_slice(b"data");
+    buf.extend_from_slice(&data_size.to_le_bytes());
+    buf.extend_from_slice(pcm);
+    buf
+}
+
 impl VllmAsrProvider {
     pub fn new(config: &AppConfig, limit: Arc<Semaphore>) -> Self {
         Self {
-            base_url: config.vllm_base_url.clone(),
+            base_url: config.vllm_asr_base_url.clone(),
             model: config.vllm_asr_model.clone(),
+            api_key: config.vllm_api_key.clone(),
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(15))
                 .build()
                 .expect("failed to build reqwest client"),
+            sample_rate: Mutex::new(config.asr_sample_rate),
             stream_state: Mutex::new(StreamState::default()),
             state: Mutex::new(ProviderState::Idle),
             limit,
@@ -50,6 +83,11 @@ impl AsrProvider for VllmAsrProvider {
         Ok(())
     }
 
+    async fn configure(&self, config: &crate::providers::AsrSessionConfig) -> ProviderResult<()> {
+        *self.sample_rate.lock().await = config.sample_rate;
+        Ok(())
+    }
+
     async fn recognize(&self, audio: &[u8], session_id: &str) -> ProviderResult<AsrResult> {
         tracing::debug!("[{session_id}] ASR recognize, audio: {} bytes", audio.len());
         let _permit = self
@@ -59,12 +97,15 @@ impl AsrProvider for VllmAsrProvider {
             .map_err(|_| ProviderError::busy("vLLM concurrency limit reached"))?;
         *self.state.lock().await = ProviderState::Streaming;
 
+        let sr = *self.sample_rate.lock().await;
+        let wav = pcm_to_wav(audio, sr);
+
         let form = reqwest::multipart::Form::new()
             .part(
                 "file",
-                reqwest::multipart::Part::bytes(audio.to_vec())
-                    .file_name("audio.pcm")
-                    .mime_str("audio/pcm")
+                reqwest::multipart::Part::bytes(wav)
+                    .file_name("audio.wav")
+                    .mime_str("audio/wav")
                     .unwrap(),
             )
             .text("model", self.model.clone());
@@ -73,7 +114,7 @@ impl AsrProvider for VllmAsrProvider {
         let resp = self
             .client
             .post(&url)
-            .header("Authorization", "Bearer EMPTY")
+            .header("Authorization", format!("Bearer {}", self.api_key))
             .multipart(form)
             .send()
             .await
@@ -181,5 +222,32 @@ impl AsrProvider for VllmAsrProvider {
         self.cancel_session().await?;
         tracing::info!("VllmAsrProvider destroyed");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pcm_to_wav;
+
+    #[test]
+    fn wav_header_has_correct_structure() {
+        let pcm = vec![0u8; 320]; // 10ms of 16kHz 16-bit mono
+        let wav = pcm_to_wav(&pcm, 16000);
+
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[12..16], b"fmt ");
+        assert_eq!(&wav[36..40], b"data");
+        // Total: 44 header + 320 data
+        assert_eq!(wav.len(), 44 + 320);
+        // RIFF size = file_size - 8
+        let riff_size = u32::from_le_bytes(wav[4..8].try_into().unwrap());
+        assert_eq!(riff_size, (44 + 320 - 8) as u32);
+        // data chunk size
+        let data_size = u32::from_le_bytes(wav[40..44].try_into().unwrap());
+        assert_eq!(data_size, 320);
+        // sample rate
+        let sr = u32::from_le_bytes(wav[24..28].try_into().unwrap());
+        assert_eq!(sr, 16000);
     }
 }

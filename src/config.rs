@@ -20,13 +20,13 @@ pub struct AppConfig {
     pub log_retention: LogRetentionConfig,
 
     // vLLM
-    pub vllm_base_url: String,
+    pub vllm_asr_base_url: String,
+    pub vllm_tts_base_url: String,
+    pub vllm_api_key: String,
     pub vllm_asr_model: String,
     pub vllm_tts_model: String,
     pub vllm_tts_voice: String,
     pub vllm_max_concurrent: usize,
-    pub vllm_ws_base_url: String,
-    pub vllm_ws_path: String,
 
     // 阿里云
     pub dashscope_api_key: String,
@@ -89,9 +89,11 @@ impl fmt::Display for AppConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "AppConfig {{ port: {}, voice_mode: {}, vllm_tts_voice: {}, aliyun_tts_voice: {}, dashscope_api_key: {} }}",
+            "AppConfig {{ port: {}, voice_mode: {}, vllm_asr_base_url: {}, vllm_tts_base_url: {}, vllm_tts_voice: {}, aliyun_tts_voice: {}, dashscope_api_key: {} }}",
             self.port,
             self.voice_mode,
+            self.vllm_asr_base_url,
+            self.vllm_tts_base_url,
             self.vllm_tts_voice,
             self.aliyun_tts_voice,
             mask_secret(&self.dashscope_api_key),
@@ -177,6 +179,12 @@ impl AppConfig {
         if let Ok(value) = std::env::var("DASHSCOPE_API_KEY") {
             if !value.trim().is_empty() {
                 self.dashscope_api_key = value;
+            }
+        }
+
+        if let Ok(value) = std::env::var("VLLM_API_KEY") {
+            if !value.trim().is_empty() {
+                self.vllm_api_key = value;
             }
         }
     }
@@ -289,8 +297,12 @@ impl Default for LogRetentionYamlConfig {
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct VllmConfig {
-    #[serde(default = "default_vllm_base_url")]
-    base_url: String,
+    #[serde(default = "default_vllm_asr_base_url")]
+    asr_base_url: String,
+    #[serde(default = "default_vllm_tts_base_url")]
+    tts_base_url: String,
+    #[serde(default)]
+    api_key: Option<String>,
     #[serde(default = "default_vllm_asr_model")]
     asr_model: String,
     #[serde(default = "default_vllm_tts_model")]
@@ -299,22 +311,18 @@ struct VllmConfig {
     tts_voice: String,
     #[serde(default = "default_vllm_max_concurrent")]
     max_concurrent: usize,
-    #[serde(default)]
-    ws_base_url: Option<String>,
-    #[serde(default = "default_vllm_ws_path")]
-    ws_path: String,
 }
 
 impl Default for VllmConfig {
     fn default() -> Self {
         Self {
-            base_url: default_vllm_base_url(),
+            asr_base_url: default_vllm_asr_base_url(),
+            tts_base_url: default_vllm_tts_base_url(),
+            api_key: None,
             asr_model: default_vllm_asr_model(),
             tts_model: default_vllm_tts_model(),
             tts_voice: default_vllm_tts_voice(),
             max_concurrent: default_vllm_max_concurrent(),
-            ws_base_url: None,
-            ws_path: default_vllm_ws_path(),
         }
     }
 }
@@ -429,8 +437,12 @@ fn default_log_retention_max_files() -> usize {
     7
 }
 
-fn default_vllm_base_url() -> String {
-    "http://localhost:8000".to_string()
+fn default_vllm_asr_base_url() -> String {
+    "http://localhost:8001".to_string()
+}
+
+fn default_vllm_tts_base_url() -> String {
+    "http://localhost:8002".to_string()
 }
 
 fn default_vllm_asr_model() -> String {
@@ -447,10 +459,6 @@ fn default_vllm_tts_voice() -> String {
 
 fn default_vllm_max_concurrent() -> usize {
     50
-}
-
-fn default_vllm_ws_path() -> String {
-    "/v1/audio/speech/stream".to_string()
 }
 
 fn default_aliyun_asr_model() -> String {
@@ -532,13 +540,14 @@ impl From<YamlConfig> for AppConfig {
                     .unwrap_or(value.logging.retention.max_files),
             },
 
-            vllm_base_url: value.vllm.base_url,
+            vllm_asr_base_url: value.vllm.asr_base_url,
+            vllm_tts_base_url: value.vllm.tts_base_url,
+            vllm_api_key: normalize_optional_string(value.vllm.api_key)
+                .unwrap_or_else(|| "EMPTY".to_string()),
             vllm_asr_model: value.vllm.asr_model,
             vllm_tts_model: value.vllm.tts_model,
             vllm_tts_voice: value.vllm.tts_voice,
             vllm_max_concurrent: value.vllm.max_concurrent,
-            vllm_ws_base_url: normalize_optional_string(value.vllm.ws_base_url).unwrap_or_default(),
-            vllm_ws_path: value.vllm.ws_path,
 
             dashscope_api_key: normalize_optional_string(value.aliyun.dashscope_api_key)
                 .unwrap_or_default(),
@@ -648,13 +657,12 @@ logging:
   location: true
   file: false
 vllm:
-  base_url: http://vllm:8000
+  asr_base_url: http://vllm-asr:8001
+  tts_base_url: http://vllm-tts:8002
   asr_model: asr-model
   tts_model: tts-model
   tts_voice: vllm-voice
   max_concurrent: 7
-  ws_base_url: ws://vllm:8000
-  ws_path: /stream
 aliyun:
   dashscope_api_key: test-key
   asr_model: aliyun-asr
@@ -685,9 +693,10 @@ audio:
         assert_eq!(config.log_rotation.max_size_bytes, 100 * 1024 * 1024);
         assert_eq!(config.log_retention.max_age_days, 7);
         assert_eq!(config.log_retention.max_files, 7);
+        assert_eq!(config.vllm_asr_base_url, "http://vllm-asr:8001");
+        assert_eq!(config.vllm_tts_base_url, "http://vllm-tts:8002");
         assert_eq!(config.vllm_tts_voice, "vllm-voice");
         assert_eq!(config.vllm_max_concurrent, 7);
-        assert_eq!(config.vllm_ws_base_url, "ws://vllm:8000");
         assert_eq!(config.aliyun_tts_voice, "aliyun-voice");
         assert_eq!(config.aliyun_asr_url, "wss://asr.example.test");
         assert_eq!(config.session_idle_timeout_ms, 4000);
@@ -710,9 +719,9 @@ audio:
         assert_eq!(config.log_rotation.max_size_bytes, 100 * 1024 * 1024);
         assert_eq!(config.log_retention.max_age_days, 7);
         assert_eq!(config.log_retention.max_files, 7);
+        assert_eq!(config.vllm_asr_base_url, "http://localhost:8001");
+        assert_eq!(config.vllm_tts_base_url, "http://localhost:8002");
         assert_eq!(config.vllm_tts_voice, "vivian");
-        assert_eq!(config.aliyun_tts_voice, "Cherry");
-        assert_eq!(config.vllm_ws_base_url, "");
         assert_eq!(config.asr_sample_rate, 16000);
         assert_eq!(config.aliyun_asr_silence_duration_ms, 1200);
         assert_eq!(config.asr_stable_duration_ms, 1200);
@@ -856,7 +865,8 @@ vllm:
         assert_eq!(config.voice_mode, "vllm");
         assert_eq!(config.allowed_origins, vec!["http://localhost:3000"]);
         assert_eq!(config.vllm_max_concurrent, 2);
-        assert_eq!(config.vllm_base_url, "http://localhost:8000");
+        assert_eq!(config.vllm_asr_base_url, "http://localhost:8001");
+        assert_eq!(config.vllm_tts_base_url, "http://localhost:8002");
         assert_eq!(config.vllm_tts_voice, "vivian");
         assert_eq!(config.aliyun_tts_voice, "Cherry");
         assert_eq!(

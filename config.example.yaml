@@ -26,14 +26,14 @@ logging:
     max_files: 7
 
 vllm:
-  base_url: http://localhost:8000
+  asr_base_url: http://localhost:8001
+  tts_base_url: http://localhost:8002
+  # Prefer setting VLLM_API_KEY in the process environment for deployed secrets.
+  api_key: EMPTY
   asr_model: Qwen/Qwen3-ASR-1.7B
   tts_model: Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice
   tts_voice: vivian
   max_concurrent: 50
-  # Leave empty/null to derive from base_url.
-  ws_base_url: ws://localhost:8000
-  ws_path: /v1/audio/speech/stream
 
 aliyun:
   # Prefer setting DASHSCOPE_API_KEY in the process environment for deployed secrets.
