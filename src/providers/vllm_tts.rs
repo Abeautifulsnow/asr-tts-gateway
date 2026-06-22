@@ -81,6 +81,7 @@ impl VllmTtsProvider {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_request_body(
         model: &str,
         text: &str,
@@ -113,6 +114,7 @@ impl VllmTtsProvider {
         body
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn stream_sentence(
         client: reqwest::Client,
         url: String,
@@ -148,8 +150,7 @@ impl VllmTtsProvider {
             let body_text = resp.text().await.unwrap_or_default();
             let guard = inner.lock().await;
             if guard.current_request_id == request_id {
-                let err =
-                    ProviderError::external(format!("TTS failed: {status} {body_text}"));
+                let err = ProviderError::external(format!("TTS failed: {status} {body_text}"));
                 for cb in &guard.error_handlers {
                     cb(err.clone());
                 }
@@ -165,7 +166,7 @@ impl VllmTtsProvider {
                     if guard.current_request_id != request_id {
                         return;
                     }
-                    let audio_bytes = Bytes::from(chunk);
+                    let audio_bytes = chunk;
                     for cb in &guard.audio_chunk_handlers {
                         cb(audio_bytes.clone(), sentence_id);
                     }
@@ -252,8 +253,7 @@ impl TtsProvider for VllmTtsProvider {
     }
 
     async fn finish_input(&self) -> ProviderResult<()> {
-        let (sentences, voice, instructions, task_type, language, ref_audio, ref_text, request_id) =
-        {
+        let (sentences, voice, instructions, task_type, language, ref_audio, ref_text, request_id) = {
             let mut guard = self.inner.lock().await;
             if guard.pending_sentences.is_empty() {
                 guard.active_permit = None;
@@ -351,11 +351,7 @@ impl TtsProvider for VllmTtsProvider {
     }
 
     async fn on_session_done(&self, callback: Box<dyn Fn() + Send + Sync>) -> ProviderResult<()> {
-        self.inner
-            .lock()
-            .await
-            .session_done_handlers
-            .push(callback);
+        self.inner.lock().await.session_done_handlers.push(callback);
         Ok(())
     }
 
