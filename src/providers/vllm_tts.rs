@@ -99,6 +99,11 @@ impl VllmTtsProvider {
             "response_format": "pcm",
             "task_type": task_type,
             "language": language,
+            // vLLM-Omni only emits incremental PCM when both flags are set.
+            // Without them `response_format: pcm` returns one buffered clip,
+            // which defeats the chunk-by-chunk callbacks below.
+            "stream": true,
+            "stream_format": "audio",
         });
         if task_type == "Base" {
             if let Some(ref ra) = ref_audio {
@@ -108,8 +113,10 @@ impl VllmTtsProvider {
                 body["ref_text"] = serde_json::json!(rt);
             }
         }
-        if task_type == "VoiceDesign" && !instructions.is_empty() {
-            body["voice_description"] = serde_json::json!(instructions);
+        // vLLM-Omni names the style/emotion field `instructions`. The
+        // CustomVoice checkpoint honours it too, so send it whenever present.
+        if !instructions.is_empty() {
+            body["instructions"] = serde_json::json!(instructions);
         }
         body
     }
@@ -259,7 +266,7 @@ impl TtsProvider for VllmTtsProvider {
                 guard.active_permit = None;
                 return Ok(());
             }
-            let ss: Vec<_> = guard.pending_sentences.drain(..).collect();
+            let ss = std::mem::take(&mut guard.pending_sentences);
             (
                 ss,
                 guard.current_voice.clone(),
@@ -406,5 +413,64 @@ impl TtsProvider for VllmTtsProvider {
         guard.active_permit = None;
         tracing::info!("VllmTtsProvider destroyed");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::VllmTtsProvider;
+
+    fn build(
+        task_type: &str,
+        instructions: &str,
+        ref_audio: &Option<String>,
+        ref_text: &Option<String>,
+    ) -> serde_json::Value {
+        VllmTtsProvider::build_request_body(
+            "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+            "你好",
+            "vivian",
+            task_type,
+            "Auto",
+            instructions,
+            ref_audio,
+            ref_text,
+        )
+    }
+
+    #[test]
+    fn request_body_asks_for_streaming_pcm() {
+        let body = build("CustomVoice", "", &None, &None);
+
+        assert_eq!(body["response_format"], serde_json::json!("pcm"));
+        assert_eq!(body["stream"], serde_json::json!(true));
+        assert_eq!(body["stream_format"], serde_json::json!("audio"));
+        assert!(body.get("instructions").is_none());
+    }
+
+    #[test]
+    fn request_body_uses_instructions_field() {
+        let body = build("VoiceDesign", "用温柔的语气", &None, &None);
+
+        assert_eq!(body["instructions"], serde_json::json!("用温柔的语气"));
+        assert!(body.get("voice_description").is_none());
+    }
+
+    #[test]
+    fn request_body_custom_voice_forwards_instructions() {
+        let body = build("CustomVoice", "语速稍快", &None, &None);
+
+        assert_eq!(body["instructions"], serde_json::json!("语速稍快"));
+    }
+
+    #[test]
+    fn request_body_keeps_base_clone_fields() {
+        let ref_audio = Some("ref.wav".to_string());
+        let ref_text = Some("原文".to_string());
+        let body = build("Base", "", &ref_audio, &ref_text);
+
+        assert_eq!(body["ref_audio"], serde_json::json!("ref.wav"));
+        assert_eq!(body["ref_text"], serde_json::json!("原文"));
+        assert!(body.get("instructions").is_none());
     }
 }
