@@ -118,17 +118,62 @@ impl BargeInDetector {
 /// Shared between barge-in detection and ASR silence-timeout speech detection
 /// so vLLM (HTTP batch) sessions can also tell whether the user is speaking.
 pub fn calculate_pcm_energy(audio: &[u8]) -> f32 {
-    if audio.is_empty() {
-        return 0.0;
-    }
-    let samples: Vec<i16> = audio
-        .chunks_exact(2)
-        .map(|c| i16::from_le_bytes([c[0], c[1]]))
-        .collect();
+    // `as_chunks` keeps this allocation-free; a trailing odd byte is ignored,
+    // which matches the previous `chunks_exact(2)` behaviour.
+    let (samples, _remainder) = audio.as_chunks::<2>();
     if samples.is_empty() {
         return 0.0;
     }
-    let sum: f64 = samples.iter().map(|&s| (s as f64).powi(2)).sum();
+    let sum: f64 = samples
+        .iter()
+        .map(|c| {
+            let sample = i16::from_le_bytes(*c);
+            (sample as f64).powi(2)
+        })
+        .sum();
     let rms = (sum / samples.len() as f64).sqrt();
     (rms / 32768.0).min(1.0) as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::calculate_pcm_energy;
+
+    fn pcm_bytes(sample: i16, count: usize) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(count * 2);
+        for _ in 0..count {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn empty_audio_has_zero_energy() {
+        assert_eq!(calculate_pcm_energy(&[]), 0.0);
+    }
+
+    #[test]
+    fn silence_has_zero_energy() {
+        assert_eq!(calculate_pcm_energy(&pcm_bytes(0, 8)), 0.0);
+    }
+
+    #[test]
+    fn full_scale_pcm_clips_to_one() {
+        assert_eq!(calculate_pcm_energy(&pcm_bytes(i16::MIN, 16)), 1.0);
+    }
+
+    #[test]
+    fn half_scale_is_half_energy() {
+        let energy = calculate_pcm_energy(&pcm_bytes(i16::MAX / 2, 16));
+        assert!((0.49..0.51).contains(&energy), "energy={energy}");
+    }
+
+    #[test]
+    fn trailing_odd_byte_is_ignored() {
+        let mut bytes = pcm_bytes(i16::MIN, 16);
+        let aligned = calculate_pcm_energy(&bytes);
+        bytes.push(0x7f);
+
+        assert_eq!(calculate_pcm_energy(&bytes), aligned);
+    }
 }

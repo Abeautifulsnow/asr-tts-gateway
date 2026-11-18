@@ -165,6 +165,10 @@ pub struct AsrSessionConfig {
 
 /// ASR Provider trait
 #[async_trait]
+// `async_trait` expands methods into pinned boxed futures marked `#[must_use]`,
+// and `ProviderResult` is already `must_use`; the duplicate cannot be removed
+// because it is macro-generated.
+#[allow(clippy::double_must_use)]
 pub trait AsrProvider: Send + Sync {
     async fn init(&self) -> ProviderResult<()>;
     async fn preconnect(&self) -> ProviderResult<()> {
@@ -200,6 +204,8 @@ pub trait AsrProvider: Send + Sync {
 
 /// TTS Provider trait
 #[async_trait]
+// See `AsrProvider`: duplicate `#[must_use]` comes from the `async_trait` expansion.
+#[allow(clippy::double_must_use)]
 pub trait TtsProvider: Send + Sync {
     async fn init(&self) -> ProviderResult<()>;
     async fn preconnect(&self) -> ProviderResult<()> {

@@ -289,7 +289,7 @@ impl VoiceSession {
     /// 事件桥接到已注册的外部回调
     pub fn wire_full_duplex_callbacks(&mut self) {
         // ── turn_manager → on_turn_state_change ──
-        let turn_cbs: Vec<_> = self.on_turn_state_change.drain(..).collect();
+        let turn_cbs = std::mem::take(&mut self.on_turn_state_change);
         let sid = self.session_id.clone();
         self.turn_manager
             .on_state_change(Box::new(move |state: TurnState| {
@@ -299,7 +299,7 @@ impl VoiceSession {
             }));
 
         // ── barge_in → on_barge_in_detected ──
-        let barge_cbs: Vec<_> = self.on_barge_in_detected.drain(..).collect();
+        let barge_cbs = std::mem::take(&mut self.on_barge_in_detected);
         let sid2 = self.session_id.clone();
         self.barge_in.on_barge_in(Box::new(move || {
             let now = std::time::SystemTime::now()
