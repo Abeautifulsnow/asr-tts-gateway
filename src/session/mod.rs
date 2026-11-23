@@ -457,13 +457,26 @@ impl SessionManager {
             let socket_id = socket_id.to_string();
             let session_for_silence = session.clone();
             let mut guard = session.lock().await;
-            guard.on_silence_timeout(Box::new(move |_sid| {
+            guard.on_silence_timeout(Box::new(move |_sid, reason| {
                 let io = io.clone();
                 let socket_id = socket_id.clone();
                 let session = session_for_silence.clone();
+                // 只有「全程没开口」才不回传文本。说过话（endpoint-silence / max-utterance）
+                // 必须把 ASR final 交给前端，否则输入框永远收不到识别结果。
+                let (closed_event, send_transcription) = if reason == "no-speech" {
+                    ("asr-silence-timeout", false)
+                } else {
+                    ("asr-auto-ended", true)
+                };
                 spawn_logged("session_asr_silence_timeout", async move {
-                    finish_asr_and_emit(&session, &io, &socket_id, "asr-silence-timeout", false)
-                        .await;
+                    finish_asr_and_emit(
+                        &session,
+                        &io,
+                        &socket_id,
+                        closed_event,
+                        send_transcription,
+                    )
+                    .await;
                 });
             }));
         }

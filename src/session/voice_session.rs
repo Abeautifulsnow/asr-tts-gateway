@@ -53,7 +53,9 @@ type BargeInCb = Box<dyn Fn(&str, u64) + Send + Sync>;
 type AudioStartCb = Box<dyn Fn(&str, u32) + Send + Sync>;
 type LlmStreamCb = Box<dyn Fn(&str, &str, bool) + Send + Sync>;
 type AutoAsrEndCb = Box<dyn Fn(&str) + Send + Sync>;
-type SilenceTimeoutCb = Box<dyn Fn(&str) + Send + Sync>;
+/// 第二个参数是触发原因：`endpoint-silence` / `max-utterance` 表示用户说过话，
+/// `no-speech` 表示全程未开口。上层据此决定是否把 ASR 最终文本回传前端。
+type SilenceTimeoutCb = Box<dyn Fn(&str, &str) + Send + Sync>;
 type BargeActionCb = Box<dyn Fn() + Send + Sync>;
 
 #[derive(Debug, Clone)]
@@ -552,7 +554,7 @@ impl VoiceSession {
             self.session_id
         );
         for cb in &self.on_silence_timeout {
-            cb(&self.session_id);
+            cb(&self.session_id, reason);
         }
     }
 
@@ -1201,7 +1203,7 @@ mod tests {
         )
         .await;
         let counter = fired.clone();
-        session.on_silence_timeout(Box::new(move |_sid| {
+        session.on_silence_timeout(Box::new(move |_sid, _reason| {
             counter.fetch_add(1, Ordering::SeqCst);
         }));
         (session, fired)
@@ -1259,7 +1261,7 @@ mod tests {
         )
         .await;
         let counter = fired.clone();
-        session.on_silence_timeout(Box::new(move |_sid| {
+        session.on_silence_timeout(Box::new(move |_sid, _reason| {
             counter.fetch_add(1, Ordering::SeqCst);
         }));
         (session, fired)
