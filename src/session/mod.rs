@@ -463,11 +463,12 @@ impl SessionManager {
                 let session = session_for_silence.clone();
                 // 只有「全程没开口」才不回传文本。说过话（endpoint-silence / max-utterance）
                 // 必须把 ASR final 交给前端，否则输入框永远收不到识别结果。
-                let (closed_event, send_transcription) = if reason == "no-speech" {
-                    ("asr-silence-timeout", false)
-                } else {
-                    ("asr-auto-ended", true)
-                };
+                let (closed_event, send_transcription) =
+                    if reason == voice_session::SILENCE_REASON_NO_SPEECH {
+                        ("asr-silence-timeout", false)
+                    } else {
+                        ("asr-auto-ended", true)
+                    };
                 spawn_logged("session_asr_silence_timeout", async move {
                     finish_asr_and_emit(
                         &session,

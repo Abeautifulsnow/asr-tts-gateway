@@ -46,7 +46,13 @@ fn resolve_tts_voice(requested_voice: Option<&str>, default_tts_voice: &str) -> 
         .to_string()
 }
 
-// ── 回调类型 ─────────────────────────────────────────────────
+// ── 静音超时原因 ─────────────────────────────────────────
+/// `on_silence_timeout` 的触发原因。上层据此决定是否回传 ASR 最终文本。
+pub const SILENCE_REASON_ENDPOINT: &str = "endpoint-silence";
+pub const SILENCE_REASON_MAX_UTTERANCE: &str = "max-utterance";
+pub const SILENCE_REASON_NO_SPEECH: &str = "no-speech";
+
+// ── 回调类型 ─────────────────────────────────────────
 type TranscriptionCb = Box<dyn Fn(&str, &str, Option<&str>, bool) + Send + Sync>;
 type TurnStateCb = Box<dyn Fn(&str, &TurnState) + Send + Sync>;
 type BargeInCb = Box<dyn Fn(&str, u64) + Send + Sync>;
@@ -521,7 +527,7 @@ impl VoiceSession {
 
         // 单轮上限兜底：无论有无语音，超时必须结束，避免无限录音。
         if self.max_utterance_ms > 0 && elapsed_ms >= self.max_utterance_ms {
-            self.fire_silence_timeout(elapsed_ms, "max-utterance");
+            self.fire_silence_timeout(elapsed_ms, SILENCE_REASON_MAX_UTTERANCE);
             return;
         }
 
@@ -533,7 +539,7 @@ impl VoiceSession {
             };
             let silent_ms = now.duration_since(last_voice_at).as_millis() as u64;
             if silent_ms >= self.endpoint_silence_ms {
-                self.fire_silence_timeout(silent_ms, "endpoint-silence");
+                self.fire_silence_timeout(silent_ms, SILENCE_REASON_ENDPOINT);
             }
             return;
         }
@@ -543,7 +549,7 @@ impl VoiceSession {
             return;
         }
         if elapsed_ms >= self.silence_timeout_ms {
-            self.fire_silence_timeout(elapsed_ms, "no-speech");
+            self.fire_silence_timeout(elapsed_ms, SILENCE_REASON_NO_SPEECH);
         }
     }
 

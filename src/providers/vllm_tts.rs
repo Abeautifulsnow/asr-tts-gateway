@@ -122,6 +122,23 @@ impl VllmTtsProvider {
         body
     }
 
+    /// 统一错误上报：只在当前请求仍然有效时通知调用方。
+    async fn report_error(inner: &Arc<Mutex<Inner>>, request_id: u32, err: ProviderError) {
+        let guard = inner.lock().await;
+        if guard.current_request_id != request_id {
+            return;
+        }
+        for cb in &guard.error_handlers {
+            cb(err.clone());
+        }
+    }
+
+    /// 200 响应也可能是 JSON/text 错误体，不能直接当 PCM 播放。
+    fn is_non_audio_response(content_type: &str) -> bool {
+        let normalized = content_type.to_ascii_lowercase();
+        normalized.contains("json") || normalized.starts_with("text/")
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn stream_sentence(
         client: reqwest::Client,
@@ -142,13 +159,12 @@ impl VllmTtsProvider {
         {
             Ok(r) => r,
             Err(e) => {
-                let guard = inner.lock().await;
-                if guard.current_request_id == request_id {
-                    let err = ProviderError::connect(format!("TTS request failed: {e}"));
-                    for cb in &guard.error_handlers {
-                        cb(err.clone());
-                    }
-                }
+                Self::report_error(
+                    &inner,
+                    request_id,
+                    ProviderError::connect(format!("TTS request failed: {e}")),
+                )
+                .await;
                 return;
             }
         };
@@ -156,13 +172,12 @@ impl VllmTtsProvider {
         if !resp.status().is_success() {
             let status = resp.status();
             let body_text = resp.text().await.unwrap_or_default();
-            let guard = inner.lock().await;
-            if guard.current_request_id == request_id {
-                let err = ProviderError::external(format!("TTS failed: {status} {body_text}"));
-                for cb in &guard.error_handlers {
-                    cb(err.clone());
-                }
-            }
+            Self::report_error(
+                &inner,
+                request_id,
+                ProviderError::external(format!("TTS failed: {status} {body_text}")),
+            )
+            .await;
             return;
         }
 
@@ -173,19 +188,18 @@ impl VllmTtsProvider {
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .unwrap_or("")
-            .to_ascii_lowercase();
-        if content_type.contains("json") || content_type.starts_with("text/") {
+            .to_string();
+        if Self::is_non_audio_response(&content_type) {
             let body_text = resp.text().await.unwrap_or_default();
-            let guard = inner.lock().await;
-            if guard.current_request_id == request_id {
-                let preview: String = body_text.chars().take(500).collect();
-                let err = ProviderError::external(format!(
+            let preview: String = body_text.chars().take(500).collect();
+            Self::report_error(
+                &inner,
+                request_id,
+                ProviderError::external(format!(
                     "TTS 返回非音频响应（Content-Type: {content_type}）: {preview}"
-                ));
-                for cb in &guard.error_handlers {
-                    cb(err.clone());
-                }
-            }
+                )),
+            )
+            .await;
             return;
         }
 
@@ -203,13 +217,12 @@ impl VllmTtsProvider {
                     }
                 }
                 Err(e) => {
-                    let guard = inner.lock().await;
-                    if guard.current_request_id == request_id {
-                        let err = ProviderError::receive(format!("TTS stream error: {e}"));
-                        for cb in &guard.error_handlers {
-                            cb(err.clone());
-                        }
-                    }
+                    Self::report_error(
+                        &inner,
+                        request_id,
+                        ProviderError::receive(format!("TTS stream error: {e}")),
+                    )
+                    .await;
                     return;
                 }
             }
@@ -463,6 +476,22 @@ mod tests {
             ref_audio,
             ref_text,
         )
+    }
+
+    #[test]
+    fn non_audio_response_detection() {
+        assert!(VllmTtsProvider::is_non_audio_response("application/json"));
+        assert!(VllmTtsProvider::is_non_audio_response(
+            "application/json; charset=utf-8"
+        ));
+        assert!(VllmTtsProvider::is_non_audio_response("Application/JSON"));
+        assert!(VllmTtsProvider::is_non_audio_response("text/plain"));
+
+        assert!(!VllmTtsProvider::is_non_audio_response("audio/pcm"));
+        assert!(!VllmTtsProvider::is_non_audio_response(
+            "application/octet-stream"
+        ));
+        assert!(!VllmTtsProvider::is_non_audio_response(""));
     }
 
     #[test]

@@ -147,6 +147,12 @@ impl AliyunTtsProvider {
         format!("evt_{}", inner.event_seq)
     }
 
+    /// 是否允许提交下一句：连接已建立、`session.update` 已确认、当前没有在途句子。
+    /// 抽成不依赖 `ws` 的纯函数，便于用布尔组合单测。
+    fn can_commit_sentence(guard: &Inner) -> bool {
+        guard.is_ready && guard.session_ready && !guard.is_sending
+    }
+
     async fn do_connect(&self, inner: &mut Inner) -> ProviderResult<()> {
         Self::ensure_connected(
             inner,
@@ -206,10 +212,21 @@ impl AliyunTtsProvider {
             "session": session,
         });
 
-        if let Some(ws) = inner.ws.as_mut() {
+        let send_result = if let Some(ws) = inner.ws.as_mut() {
             ws.send(Message::Text(config.to_string().into()))
                 .await
-                .map_err(|e| ProviderError::send(e.to_string()))?;
+                .map_err(|e| e.to_string())
+        } else {
+            Ok(())
+        };
+        if let Err(e) = send_result {
+            // 回滚半建立状态：否则下一次 ensure_connected 会走快路径，
+            // 把这条没有 reader、也没有就绪兜底的连接当成可用连接，
+            // flush 会被 session_ready 守卫永久挡住且不留任何日志。
+            inner.ws = None;
+            inner.is_ready = false;
+            inner.session_ready = false;
+            return Err(ProviderError::send(e));
         }
 
         let conn_id = inner.current_request_id;
@@ -327,7 +344,7 @@ impl AliyunTtsProvider {
             }
             return Ok(());
         }
-        if guard.ws.is_none() || !guard.is_ready || !guard.session_ready || guard.is_sending {
+        if guard.ws.is_none() || !Self::can_commit_sentence(&guard) {
             return Ok(());
         }
 
@@ -359,30 +376,55 @@ impl AliyunTtsProvider {
             "event_id": commit_event_id
         });
 
-        if let Some(ws) = guard.ws.as_mut() {
-            ws.send(Message::Text(msg.to_string().into()))
-                .await
-                .map_err(|e| ProviderError::send(e.to_string()))?;
-            ws.send(Message::Text(commit.to_string().into()))
-                .await
-                .map_err(|e| ProviderError::send(e.to_string()))?;
-            tracing::debug!(
-                "Committed TTS sentence {}: {:?}",
-                sentence.sentence_id,
-                sentence.text
+        let send_result = if let Some(ws) = guard.ws.as_mut() {
+            match ws.send(Message::Text(msg.to_string().into())).await {
+                Ok(()) => ws
+                    .send(Message::Text(commit.to_string().into()))
+                    .await
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            }
+        } else {
+            Ok(())
+        };
+
+        if let Err(e) = send_result {
+            // 句子必须回到队首，并丢弃这条连接；
+            // 否则 is_sending 会永久为 true，后续 flush 全部被挡住。
+            guard.sentence_queue.insert(
+                0,
+                PendingSentence {
+                    sentence_id: sentence.sentence_id,
+                    text: sentence.text.clone(),
+                    is_last_fragment: sentence.is_last_fragment,
+                    retries: sentence.retries,
+                },
             );
-            let timeout = guard.response_activity_timeout;
-            Self::cancel_response_watchdog(&mut guard);
-            guard.response_watchdog = Some(Self::schedule_response_watchdog(
-                inner.clone(),
-                guard.current_request_id,
-                sentence.sentence_id,
-                timeout,
-                guard.base_url.clone(),
-                guard.api_key.clone(),
-                guard.model.clone(),
-            ));
+            guard.is_sending = false;
+            guard.ws = None;
+            guard.is_ready = false;
+            guard.session_ready = false;
+            guard.current_batch.clear();
+            Self::clear_active_sentence(&mut guard);
+            return Err(ProviderError::send(e));
         }
+
+        tracing::debug!(
+            "Committed TTS sentence {}: {:?}",
+            sentence.sentence_id,
+            sentence.text
+        );
+        let timeout = guard.response_activity_timeout;
+        Self::cancel_response_watchdog(&mut guard);
+        guard.response_watchdog = Some(Self::schedule_response_watchdog(
+            inner.clone(),
+            guard.current_request_id,
+            sentence.sentence_id,
+            timeout,
+            guard.base_url.clone(),
+            guard.api_key.clone(),
+            guard.model.clone(),
+        ));
 
         Ok(())
     }
@@ -1170,6 +1212,35 @@ mod tests {
             session_done_handlers: Vec::new(),
             error_handlers: Vec::new(),
         }
+    }
+
+    #[test]
+    fn next_event_id_increments_and_stays_unique() {
+        let mut inner = test_inner();
+
+        let first = AliyunTtsProvider::next_event_id(&mut inner);
+        let second = AliyunTtsProvider::next_event_id(&mut inner);
+
+        assert_ne!(first, second);
+        assert_eq!(inner.event_seq, 2);
+    }
+
+    #[test]
+    fn can_commit_sentence_requires_ready_session_and_idle_link() {
+        let mut inner = test_inner();
+        inner.is_sending = false;
+        assert!(AliyunTtsProvider::can_commit_sentence(&inner));
+
+        inner.session_ready = false;
+        assert!(!AliyunTtsProvider::can_commit_sentence(&inner));
+
+        inner.session_ready = true;
+        inner.is_sending = true;
+        assert!(!AliyunTtsProvider::can_commit_sentence(&inner));
+
+        inner.is_sending = false;
+        inner.is_ready = false;
+        assert!(!AliyunTtsProvider::can_commit_sentence(&inner));
     }
 
     #[test]
