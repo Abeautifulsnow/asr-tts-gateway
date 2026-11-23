@@ -2,6 +2,12 @@
 server:
   voice_mode: vllm
   port: 9999
+  # Extra origins to allow beyond loopback. Values must be exact
+  # `scheme://host[:port]` strings (no trailing slash, no wildcards).
+  # Loopback origins (localhost / 127.0.0.1 / [::1]) are always allowed on
+  # any port, so desktop agents that drift from 33217 upward need no entry here.
+  # Add non-loopback origins (e.g. an intranet IP) below when the frontend is
+  # served from another host.
   allowed_origins:
     - http://localhost:3000
     - http://127.0.0.1:3000

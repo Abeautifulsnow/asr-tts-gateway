@@ -15,11 +15,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use axum::http::Method;
+use axum::http::{header::HeaderValue, request::Parts, Method};
 use axum::Router;
 use socketioxide::extract::SocketRef;
 use socketioxide::SocketIo;
-use tower_http::cors::{AllowHeaders, CorsLayer};
+use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::time::FormatTime;
 use tracing_subscriber::prelude::*;
@@ -225,6 +225,56 @@ fn remove_excess_rotated_logs(path: &Path, max_files: usize) -> io::Result<()> {
     Ok(())
 }
 
+/// 允许来源 = `server.allowed_origins` 白名单命中，或本机任意端口。
+fn is_origin_allowed(origin: &HeaderValue, allowed_origins: &[HeaderValue]) -> bool {
+    allowed_origins.iter().any(|allowed| allowed == origin) || is_loopback_origin(origin)
+}
+
+/// 判断 Origin 是否指向本机（`localhost` / `127.0.0.1` / `[::1]`），端口不限。
+///
+/// Origin 的标准形式是 `scheme://host[:port]`，不含路径与凭据；这里仍做防御性解析，
+/// 避免 `http://localhost:80@evil.com` 这类花式写法被前缀匹配放行。
+fn is_loopback_origin(origin: &HeaderValue) -> bool {
+    let Ok(value) = origin.to_str() else {
+        return false;
+    };
+    let value = value.trim_end_matches('/');
+    let Some((scheme, authority)) = value.split_once("://") else {
+        return false;
+    };
+    if !matches!(scheme, "http" | "https") {
+        return false;
+    }
+
+    // 只取 host：IPv6 字面量带方括号，其余按最后一个冒号切掉端口。
+    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
+        match after_bracket.split_once(']') {
+            Some((host, _)) => format!("[{host}]"),
+            None => return false,
+        }
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+            return false;
+        }
+        host.to_string()
+    } else {
+        authority.to_string()
+    };
+
+    matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]")
+}
+
+/// 构建 CORS 层：`allowed_origins` 白名单精确命中，或本机任意端口放行。
+fn build_cors_layer(allowed_origins: Vec<HeaderValue>) -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(
+            move |origin: &HeaderValue, _: &Parts| is_origin_allowed(origin, &allowed_origins),
+        ))
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers(AllowHeaders::mirror_request())
+        .allow_credentials(true)
+}
+
 fn init_logging(config: &AppConfig) -> io::Result<()> {
     let filter = EnvFilter::try_new(&config.log_filter).unwrap_or_else(|_| EnvFilter::new("info"));
     let timer = ShanghaiTimer;
@@ -290,26 +340,27 @@ async fn main() {
         });
     }
 
-    let origins: Vec<_> = config
+    let allowed_origins: Vec<HeaderValue> = config
         .allowed_origins
         .iter()
-        .map(|origin| {
-            origin
-                .parse()
-                .unwrap_or_else(|e| panic!("Invalid allowed origin `{origin}`: {e}"))
+        .filter_map(|origin| match origin.parse::<HeaderValue>() {
+            Ok(value) => Some(value),
+            Err(e) => {
+                tracing::warn!("Ignoring invalid allowed origin `{origin}`: {e}");
+                None
+            }
         })
         .collect();
 
-    let cors = CorsLayer::new()
-        .allow_origin(origins)
-        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
-        .allow_headers(AllowHeaders::mirror_request())
-        .allow_credentials(true);
+    // 白名单之外再放行本机任意端口：桌面端 agent 的端口会在 33217 起顺延，写不进白名单。
+    let cors = build_cors_layer(allowed_origins);
 
+    // CORS 必须位于 socketioxide 之外层：engine.io 自行应答 /socket.io/*，
+    // 内层 layer 收不到这些请求，Socket.IO 的握手响应就会缺少 CORS 头。
     let app = Router::new()
         .merge(http_routes::voice_routes(factory.clone()))
-        .layer(cors)
-        .layer(layer);
+        .layer(layer)
+        .layer(cors);
 
     let port = config.port;
     let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
@@ -339,12 +390,17 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_shanghai_time, open_log_file, remove_expired_rotated_logs_at, RotatingLogWriter,
+        build_cors_layer, format_shanghai_time, is_loopback_origin, is_origin_allowed,
+        open_log_file, remove_expired_rotated_logs_at, RotatingLogWriter, Router, SocketIo,
     };
     use crate::config::{LogRetentionConfig, LogRotationConfig};
+    use axum::body::Body;
+    use axum::http::{HeaderValue, Request};
+    use axum::routing::get;
     use chrono::TimeZone;
     use std::io::Write;
     use std::time::{Duration, SystemTime};
+    use tower::ServiceExt;
 
     #[test]
     fn formats_log_time_as_asia_shanghai() {
@@ -415,6 +471,100 @@ mod tests {
         let _ = std::fs::remove_file(path.with_file_name("service.log.1"));
         let _ = std::fs::remove_file(path.with_file_name("service.log.2"));
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn loopback_origins_on_any_port_are_allowed() {
+        for origin in [
+            "http://localhost:33217",
+            "http://127.0.0.1:33218",
+            "https://127.0.0.1",
+            "https://localhost:33217",
+            "http://[::1]:33217",
+        ] {
+            let origin = HeaderValue::from_str(origin).expect("valid header value");
+            assert!(is_loopback_origin(&origin), "{origin:?} should be loopback");
+        }
+    }
+
+    #[test]
+    fn non_loopback_origins_are_rejected() {
+        for origin in [
+            "http://localhost.evil.com:33217",
+            "http://127.0.0.1@evil.com",
+            "http://localhost:80@evil.com",
+            "http://192.168.1.20:33217",
+            "http://evil.com:33217",
+            "http://[::2]:33217",
+            "null",
+            "file://localhost",
+            "tauri://localhost",
+        ] {
+            let origin = HeaderValue::from_str(origin).expect("valid header value");
+            assert!(
+                !is_loopback_origin(&origin),
+                "{origin:?} should not be loopback"
+            );
+        }
+    }
+
+    #[test]
+    fn configured_origins_are_allowed_beyond_loopback() {
+        let allowed = vec![HeaderValue::from_static("http://192.168.1.20:5173")];
+
+        assert!(is_origin_allowed(
+            &HeaderValue::from_static("http://192.168.1.20:5173"),
+            &allowed
+        ));
+        assert!(is_origin_allowed(
+            &HeaderValue::from_static("http://127.0.0.1:33217"),
+            &allowed
+        ));
+        assert!(!is_origin_allowed(
+            &HeaderValue::from_static("http://192.168.1.21:5173"),
+            &allowed
+        ));
+    }
+
+    /// 复现 main() 的 layer 顺序：cors 必须在 socketio 层之外，
+    /// 否则 engine.io 自答的 /socket.io/* 响应会丢失 CORS 头。
+    #[tokio::test]
+    async fn cors_headers_reach_socketio_handshake_and_voice_routes() {
+        let (layer, _io) = SocketIo::new_layer();
+        let app = Router::new()
+            .route("/voice/health", get(|| async { "ok" }))
+            .layer(layer)
+            .layer(build_cors_layer(Vec::new()));
+
+        for path in ["/socket.io/?EIO=4&transport=polling", "/voice/health"] {
+            let req = Request::builder()
+                .uri(path)
+                .header("origin", "http://localhost:33217")
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert!(
+                resp.headers().contains_key("access-control-allow-origin"),
+                "{path} should carry access-control-allow-origin"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn disallowed_origin_gets_no_cors_headers() {
+        let (layer, _io) = SocketIo::new_layer();
+        let app = Router::new()
+            .route("/voice/health", get(|| async { "ok" }))
+            .layer(layer)
+            .layer(build_cors_layer(Vec::new()));
+
+        let req = Request::builder()
+            .uri("/voice/health")
+            .header("origin", "http://evil.com:33217")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert!(!resp.headers().contains_key("access-control-allow-origin"));
     }
 
     #[test]

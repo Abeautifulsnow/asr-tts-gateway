@@ -11,3 +11,6 @@ logs/
 *.log
 tests/*
 outputs/
+.mimosa
+.codegraph
+.siact
