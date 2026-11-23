@@ -40,6 +40,10 @@ vllm:
   tts_model: Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice
   tts_voice: vivian
   max_concurrent: 50
+  # Per-request timeout for POST /v1/audio/transcriptions, in seconds.
+  # CPU inference and first-request model loading can take far longer than a
+  # short GPU batch; raise this before blaming the provider for timeouts.
+  asr_timeout_seconds: 15
 
 aliyun:
   # Prefer setting DASHSCOPE_API_KEY in the process environment for deployed secrets.
@@ -62,6 +66,18 @@ session:
   asr_stable_duration_ms: 1200
   # No-speech timeout (ms). If user starts ASR but never speaks within this window, the session ends and frontend is notified via "asr-silence-timeout".
   asr_silence_timeout_ms: 8000
+  # "Finished speaking" detection for batch ASR (vLLM/FunASR HTTP), which emits
+  # no interim transcripts. After speech energy is detected, end the turn once
+  # the audio has been silent for this long. 0 keeps the legacy behaviour:
+  # the turn ends `asr_silence_timeout_ms` after recording starts, regardless
+  # of what the user is doing. Recommended: 400-800 for batch providers.
+  asr_endpoint_silence_ms: 0
+  # Hard cap on a single ASR turn (ms), regardless of speech. Protects against
+  # endless recording when the caller never stops. 0 = unlimited.
+  asr_max_utterance_ms: 0
+  # PCM RMS energy (0.0-1.0) above which a frame counts as speech. Matches the
+  # barge-in default; lower it for quiet microphones, raise it for noisy rooms.
+  asr_energy_threshold: 0.01
 
 audio:
   # Keep provider-compatible sample rates unless a provider contract changes.

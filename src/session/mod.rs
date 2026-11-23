@@ -205,6 +205,9 @@ impl SessionManager {
                     default_tts_voice: default_tts_voice_for_mode(config).to_string(),
                     stable_duration_ms: config.asr_stable_duration_ms,
                     silence_timeout_ms: config.asr_silence_timeout_ms,
+                    endpoint_silence_ms: config.asr_endpoint_silence_ms,
+                    max_utterance_ms: config.asr_max_utterance_ms,
+                    energy_threshold: config.asr_energy_threshold,
                 },
             )
             .await,
@@ -791,6 +794,9 @@ mod tests {
                     default_tts_voice: "vivian".to_string(),
                     stable_duration_ms: 1200,
                     silence_timeout_ms: 8000,
+                    endpoint_silence_ms: 0,
+                    max_utterance_ms: 0,
+                    energy_threshold: 0.01,
                 },
             )
             .await,

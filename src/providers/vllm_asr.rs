@@ -60,7 +60,9 @@ impl VllmAsrProvider {
             model: config.vllm_asr_model.clone(),
             api_key: config.vllm_api_key.clone(),
             client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(15))
+                // 推理耗时随音频长度、硬件和首次加载模型而变，不做硬编码。
+                // 下限 1s：配置误写 0 时不应退化为立即超时。
+                .timeout(Duration::from_secs(config.vllm_asr_timeout_seconds.max(1)))
                 .build()
                 .expect("failed to build reqwest client"),
             sample_rate: Mutex::new(config.asr_sample_rate),

@@ -3,7 +3,7 @@
 /// 全双工增强：ASR + TTS 并行、Barge-in 打断、话轮管理、延迟监控
 use std::sync::{Arc, LazyLock};
 
-use super::barge_in::BargeInDetector;
+use super::barge_in::{calculate_pcm_energy, BargeInDetector};
 use super::turn_taking::TurnTakingManager;
 use super::types::*;
 use crate::providers::{
@@ -63,6 +63,12 @@ pub struct VoiceSessionConfig {
     pub default_tts_voice: String,
     pub stable_duration_ms: u64,
     pub silence_timeout_ms: u64,
+    /// 检测到语音后，连续静音超过该值即判定「说完」。0 = 关闭，沿用固定窗口。
+    pub endpoint_silence_ms: u64,
+    /// 单轮 ASR 最长时长（兜底）。0 = 不限。
+    pub max_utterance_ms: u64,
+    /// 判定「有声」的 PCM RMS 能量阈值（归一化到 0.0~1.0）。
+    pub energy_threshold: f32,
 }
 
 pub struct VoiceSession {
@@ -108,6 +114,13 @@ pub struct VoiceSession {
     has_spoken: bool,
     silence_timeout_fired: bool,
     silence_timeout_ms: u64,
+
+    // ASR 能量断句（批式 provider 没有 interim 可用时的「说完」判定）
+    endpoint_silence_ms: u64,
+    max_utterance_ms: u64,
+    energy_threshold: f32,
+    has_speech_energy: bool,
+    last_voice_at: Option<std::time::Instant>,
 
     // TTS 文本缓冲（服务端句子分割）
     tts_buffer: String,
@@ -190,6 +203,11 @@ impl VoiceSession {
             has_spoken: false,
             silence_timeout_fired: false,
             silence_timeout_ms: config.silence_timeout_ms,
+            endpoint_silence_ms: config.endpoint_silence_ms,
+            max_utterance_ms: config.max_utterance_ms,
+            energy_threshold: config.energy_threshold,
+            has_speech_energy: false,
+            last_voice_at: None,
             tts_buffer: String::new(),
             tts_send_index: 0,
             on_transcription: Vec::new(),
@@ -325,6 +343,8 @@ impl VoiceSession {
         self.asr_started_at = Some(std::time::Instant::now());
         self.has_spoken = false;
         self.silence_timeout_fired = false;
+        self.has_speech_energy = false;
+        self.last_voice_at = None;
 
         if self.is_full_duplex {
             self.turn_manager.on_user_speech_start();
@@ -345,13 +365,16 @@ impl VoiceSession {
         }
         self.asr_audio_buffer.extend_from_slice(audio);
 
-        // Provider-agnostic safety net: drive the silence timeout from every
-        // audio frame so vLLM (HTTP batch, no interim events) also honours
-        // `asr_silence_timeout_ms`. `has_spoken` is intentionally NOT set from
-        // PCM energy here — open-mic background noise would otherwise silently
-        // cancel the timeout on Aliyun too. The flag stays driven by a real
-        // non-empty interim transcript (Aliyun) or remains false for the
-        // lifetime of a vLLM turn (no interim → elapsed wins).
+        // 能量断句：只记录「最后一次检测到有声」的时间，不设置 `has_spoken`，
+        // 后者必须由真实的 interim 文本驱动（开麦噪声不能取消无语音超时）。
+        if self.endpoint_silence_ms > 0 && calculate_pcm_energy(audio) > self.energy_threshold {
+            self.has_speech_energy = true;
+            self.last_voice_at = Some(std::time::Instant::now());
+        }
+
+        // Provider-agnostic safety net: drive the ASR timeout from every audio
+        // frame so vLLM (HTTP batch, no interim events) can still decide when
+        // the user finished speaking.
         self.check_silence_timeout();
 
         self.touch();
@@ -487,26 +510,46 @@ impl VoiceSession {
     /// 调用方既可以来自 `append_audio`（vLLM 批量模式靠 PCM 能量判断），
     /// 也可以来自 `handle_asr_interim` 收到空 interim 时（Aliyun 流式模式）。
     fn check_silence_timeout(&mut self) {
-        if self.silence_timeout_fired
-            || self.has_spoken
-            || self.silence_timeout_ms == 0
-            || !self.is_asr_active
-        {
+        if self.silence_timeout_fired || self.has_spoken || !self.is_asr_active {
             return;
         }
-        let elapsed_ms = self
-            .asr_started_at
-            .map(|t| t.elapsed().as_millis() as u64)
-            .unwrap_or(0);
-        if elapsed_ms < self.silence_timeout_ms {
+        let now = std::time::Instant::now();
+        let started = self.asr_started_at.unwrap_or(now);
+        let elapsed_ms = now.duration_since(started).as_millis() as u64;
+
+        // 单轮上限兜底：无论有无语音，超时必须结束，避免无限录音。
+        if self.max_utterance_ms > 0 && elapsed_ms >= self.max_utterance_ms {
+            self.fire_silence_timeout(elapsed_ms, "max-utterance");
             return;
         }
+
+        // 能量断句：仅在显式开启（endpoint_silence_ms > 0）且已检测到语音时生效，
+        // 计时基准从「开始录音」改为「最后一帧有声」。
+        if self.endpoint_silence_ms > 0 && self.has_speech_energy {
+            let Some(last_voice_at) = self.last_voice_at else {
+                return;
+            };
+            let silent_ms = now.duration_since(last_voice_at).as_millis() as u64;
+            if silent_ms >= self.endpoint_silence_ms {
+                self.fire_silence_timeout(silent_ms, "endpoint-silence");
+            }
+            return;
+        }
+
+        // 历史行为：从开始录音固定计时（无语音输入，或未开启能量断句）。
+        if self.silence_timeout_ms == 0 {
+            return;
+        }
+        if elapsed_ms >= self.silence_timeout_ms {
+            self.fire_silence_timeout(elapsed_ms, "no-speech");
+        }
+    }
+
+    fn fire_silence_timeout(&mut self, elapsed_ms: u64, reason: &str) {
         self.silence_timeout_fired = true;
         tracing::info!(
-            "[{}] Silence timeout (no speech for {}ms >= {}ms)",
-            self.session_id,
-            elapsed_ms,
-            self.silence_timeout_ms
+            "[{}] ASR silence timeout ({reason}) after {elapsed_ms}ms",
+            self.session_id
         );
         for cb in &self.on_silence_timeout {
             cb(&self.session_id);
@@ -942,6 +985,21 @@ mod tests {
             default_tts_voice: default_tts_voice.to_string(),
             stable_duration_ms: 1200,
             silence_timeout_ms,
+            // 默认关闭能量断句，保持历史测试语义不变
+            endpoint_silence_ms: 0,
+            max_utterance_ms: 0,
+            energy_threshold: 0.015,
+        }
+    }
+
+    fn endpoint_session_config(
+        endpoint_silence_ms: u64,
+        max_utterance_ms: u64,
+    ) -> VoiceSessionConfig {
+        VoiceSessionConfig {
+            endpoint_silence_ms,
+            max_utterance_ms,
+            ..test_session_config("vivian", 8000)
         }
     }
 
@@ -1185,6 +1243,87 @@ mod tests {
         assert_eq!(fired.load(Ordering::SeqCst), 1);
         assert!(!session.has_spoken);
         assert!(session.silence_timeout_fired);
+    }
+
+    async fn endpoint_session(
+        endpoint_silence_ms: u64,
+        max_utterance_ms: u64,
+    ) -> (VoiceSession, Arc<AtomicUsize>) {
+        let fired = Arc::new(AtomicUsize::new(0));
+        let mut session = VoiceSession::new(
+            "s1".to_string(),
+            start_options(),
+            Arc::new(FakeAsrProvider),
+            Arc::new(FakeTtsProvider::default()),
+            endpoint_session_config(endpoint_silence_ms, max_utterance_ms),
+        )
+        .await;
+        let counter = fired.clone();
+        session.on_silence_timeout(Box::new(move |_sid| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+        (session, fired)
+    }
+
+    #[tokio::test]
+    async fn speech_then_endpoint_silence_fires_timeout() {
+        let (mut session, fired) = endpoint_session(300, 0).await;
+        session.start_asr();
+
+        session.append_audio(&speech_pcm_frame());
+        assert!(session.has_speech_energy);
+        assert_eq!(fired.load(Ordering::SeqCst), 0);
+
+        // 回拨「最后一帧有声」的时间，模拟用户已经沉默超过窗口
+        session.last_voice_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(400));
+        session.append_audio(&silent_pcm_frame());
+
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+        assert!(session.silence_timeout_fired);
+    }
+
+    #[tokio::test]
+    async fn continuous_speech_is_not_cut_by_fixed_window() {
+        // 录音已持续 20s（远超 8s 的无语音超时），但只要还在说话就不应结束。
+        let (mut session, fired) = endpoint_session(300, 0).await;
+        session.start_asr();
+        session.asr_started_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(20));
+
+        for _ in 0..3 {
+            session.append_audio(&speech_pcm_frame());
+        }
+
+        assert_eq!(fired.load(Ordering::SeqCst), 0);
+        assert!(!session.silence_timeout_fired);
+    }
+
+    #[tokio::test]
+    async fn max_utterance_caps_endless_speech() {
+        let (mut session, fired) = endpoint_session(300, 1_000).await;
+        session.start_asr();
+        session.asr_started_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(1_500));
+
+        // 即使检测到语音，超过单轮上限也要强制结束
+        session.append_audio(&speech_pcm_frame());
+
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+        assert!(session.silence_timeout_fired);
+    }
+
+    #[tokio::test]
+    async fn no_speech_still_uses_no_speech_timeout() {
+        let (mut session, fired) = endpoint_session(300, 0).await;
+        session.start_asr();
+        session.asr_started_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(8_100));
+
+        session.append_audio(&silent_pcm_frame());
+
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+        assert!(!session.has_speech_energy);
     }
 
     #[tokio::test]

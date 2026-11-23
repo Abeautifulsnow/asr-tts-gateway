@@ -27,6 +27,7 @@ pub struct AppConfig {
     pub vllm_tts_model: String,
     pub vllm_tts_voice: String,
     pub vllm_max_concurrent: usize,
+    pub vllm_asr_timeout_seconds: u64,
 
     // 阿里云
     pub dashscope_api_key: String,
@@ -43,6 +44,9 @@ pub struct AppConfig {
     pub session_idle_timeout_ms: u64,
     pub asr_stable_duration_ms: u64,
     pub asr_silence_timeout_ms: u64,
+    pub asr_endpoint_silence_ms: u64,
+    pub asr_max_utterance_ms: u64,
+    pub asr_energy_threshold: f32,
 
     // Audio
     pub asr_sample_rate: u32,
@@ -311,6 +315,8 @@ struct VllmConfig {
     tts_voice: String,
     #[serde(default = "default_vllm_max_concurrent")]
     max_concurrent: usize,
+    #[serde(default = "default_vllm_asr_timeout_seconds")]
+    asr_timeout_seconds: u64,
 }
 
 impl Default for VllmConfig {
@@ -323,6 +329,7 @@ impl Default for VllmConfig {
             tts_model: default_vllm_tts_model(),
             tts_voice: default_vllm_tts_voice(),
             max_concurrent: default_vllm_max_concurrent(),
+            asr_timeout_seconds: default_vllm_asr_timeout_seconds(),
         }
     }
 }
@@ -374,6 +381,12 @@ struct SessionConfig {
     asr_stable_duration_ms: u64,
     #[serde(default = "default_asr_silence_timeout_ms")]
     asr_silence_timeout_ms: u64,
+    #[serde(default = "default_asr_endpoint_silence_ms")]
+    asr_endpoint_silence_ms: u64,
+    #[serde(default = "default_asr_max_utterance_ms")]
+    asr_max_utterance_ms: u64,
+    #[serde(default = "default_asr_energy_threshold")]
+    asr_energy_threshold: f32,
 }
 
 impl Default for SessionConfig {
@@ -383,6 +396,9 @@ impl Default for SessionConfig {
             idle_timeout_ms: default_session_idle_timeout_ms(),
             asr_stable_duration_ms: default_asr_stable_duration_ms(),
             asr_silence_timeout_ms: default_asr_silence_timeout_ms(),
+            asr_endpoint_silence_ms: default_asr_endpoint_silence_ms(),
+            asr_max_utterance_ms: default_asr_max_utterance_ms(),
+            asr_energy_threshold: default_asr_energy_threshold(),
         }
     }
 }
@@ -461,6 +477,10 @@ fn default_vllm_max_concurrent() -> usize {
     50
 }
 
+fn default_vllm_asr_timeout_seconds() -> u64 {
+    15
+}
+
 fn default_aliyun_asr_model() -> String {
     "qwen3-asr-flash-realtime".to_string()
 }
@@ -499,6 +519,21 @@ fn default_asr_stable_duration_ms() -> u64 {
 
 fn default_asr_silence_timeout_ms() -> u64 {
     8000
+}
+
+/// 0 = 关闭能量断句，保持「从录音开始固定计时」的历史行为。
+fn default_asr_endpoint_silence_ms() -> u64 {
+    0
+}
+
+/// 0 = 不限单轮时长。
+fn default_asr_max_utterance_ms() -> u64 {
+    0
+}
+
+/// 与 `session::barge_in::DEFAULT_SILENCE_THRESHOLD` 保持一致。
+fn default_asr_energy_threshold() -> f32 {
+    0.01
 }
 
 fn default_asr_sample_rate() -> u32 {
@@ -548,6 +583,7 @@ impl From<YamlConfig> for AppConfig {
             vllm_tts_model: value.vllm.tts_model,
             vllm_tts_voice: value.vllm.tts_voice,
             vllm_max_concurrent: value.vllm.max_concurrent,
+            vllm_asr_timeout_seconds: value.vllm.asr_timeout_seconds,
 
             dashscope_api_key: normalize_optional_string(value.aliyun.dashscope_api_key)
                 .unwrap_or_default(),
@@ -563,6 +599,9 @@ impl From<YamlConfig> for AppConfig {
             session_idle_timeout_ms: value.session.idle_timeout_ms,
             asr_stable_duration_ms: value.session.asr_stable_duration_ms,
             asr_silence_timeout_ms: value.session.asr_silence_timeout_ms,
+            asr_endpoint_silence_ms: value.session.asr_endpoint_silence_ms,
+            asr_max_utterance_ms: value.session.asr_max_utterance_ms,
+            asr_energy_threshold: value.session.asr_energy_threshold,
 
             asr_sample_rate: value.audio.asr_sample_rate,
             tts_sample_rate: value.audio.tts_sample_rate,
@@ -663,6 +702,7 @@ vllm:
   tts_model: tts-model
   tts_voice: vllm-voice
   max_concurrent: 7
+  asr_timeout_seconds: 42
 aliyun:
   dashscope_api_key: test-key
   asr_model: aliyun-asr
@@ -677,6 +717,9 @@ session:
   idle_timeout_ms: 4000
   asr_stable_duration_ms: 900
   asr_silence_timeout_ms: 5000
+  asr_endpoint_silence_ms: 700
+  asr_max_utterance_ms: 30000
+  asr_energy_threshold: 0.02
 audio:
   asr_sample_rate: 8000
   tts_sample_rate: 22050
@@ -705,6 +748,10 @@ audio:
         assert_eq!(config.aliyun_asr_silence_duration_ms, 800);
         assert_eq!(config.asr_stable_duration_ms, 900);
         assert_eq!(config.asr_silence_timeout_ms, 5000);
+        assert_eq!(config.vllm_asr_timeout_seconds, 42);
+        assert_eq!(config.asr_endpoint_silence_ms, 700);
+        assert_eq!(config.asr_max_utterance_ms, 30_000);
+        assert_eq!(config.asr_energy_threshold, 0.02);
     }
 
     #[test]
@@ -726,6 +773,31 @@ audio:
         assert_eq!(config.aliyun_asr_silence_duration_ms, 1200);
         assert_eq!(config.asr_stable_duration_ms, 1200);
         assert_eq!(config.asr_silence_timeout_ms, 8000);
+        assert_eq!(config.vllm_asr_timeout_seconds, 15);
+        assert_eq!(config.asr_endpoint_silence_ms, 0);
+        assert_eq!(config.asr_max_utterance_ms, 0);
+        assert_eq!(config.asr_energy_threshold, 0.01);
+    }
+
+    #[test]
+    fn partial_asr_endpoint_sections_keep_other_defaults() {
+        let config = AppConfig::from_yaml_str(
+            r#"
+session:
+  asr_endpoint_silence_ms: 600
+vllm:
+  asr_timeout_seconds: 30
+"#,
+        )
+        .expect("parse config");
+
+        assert_eq!(config.asr_endpoint_silence_ms, 600);
+        assert_eq!(config.vllm_asr_timeout_seconds, 30);
+        // 未声明的字段保持默认值
+        assert_eq!(config.asr_silence_timeout_ms, 8000);
+        assert_eq!(config.asr_max_utterance_ms, 0);
+        assert_eq!(config.asr_energy_threshold, 0.01);
+        assert_eq!(config.vllm_asr_base_url, "http://localhost:8001");
     }
 
     #[test]
