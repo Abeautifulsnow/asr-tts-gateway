@@ -13,6 +13,13 @@ logs/
 .codex/
 .opencode/
 .trellis/
+.siact/
+.mimosa/
+.zread/
+.codegraph/
+
+outputs/
 
 Dockerfile
+docker-compose*.yml
 README.md

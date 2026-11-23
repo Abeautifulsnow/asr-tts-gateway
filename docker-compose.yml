@@ -1,0 +1,87 @@
+# ---------------------------------------------------------------------------
+# sime-asr-tts 部署编排（单服务）
+#
+# 快速开始：
+#   cp config.example.yaml config.yaml      # 按环境改 voice_mode / provider 地址
+#   printf 'DASHSCOPE_API_KEY=sk-xxx\n' > .env   # 或 VLLM_API_KEY
+#   docker compose up -d --build
+#   curl http://127.0.0.1:9999/voice/diagnose
+#
+# 约束提醒：
+#   * 容器内部端口固定 9999，需与 config.yaml 的 server.port 保持一致；
+#     若要换端口，改 SIME_ASR_TTS_PORT 的同时也要改 server.port。
+#   * vLLM / vLLM-Omni 不在此编排内（需 GPU，单实例单模型，ASR/TTS 双进程双端口），
+#     由人工先行启动。容器内怎么填 vllm 地址，两种接法二选一：
+#       1) vLLM 在本机宿主机上：
+#            vllm.asr_base_url: http://host.docker.internal:8001
+#            vllm.tts_base_url: http://host.docker.internal:8002
+#          （host.docker.internal 只在容器里有解析，宿主机直接 cargo run 时解析不了）
+#       2) vLLM 已部署在固定 IP（例如当前 config.yaml 里的 192.100.4.125）：
+#            直接沿用该 IP 即可，容器内可路由，不需要 host.docker.internal
+#   * allowed_origins 记得包含前端实际来源，否则 Socket.IO 握手会被 CORS 拒绝。
+# ---------------------------------------------------------------------------
+
+name: sime-asr-tts
+
+services:
+  sime-asr-tts:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: sime-asr-tts:latest
+    container_name: sime-asr-tts
+    restart: unless-stopped
+
+    # 应用只安装了 SIGINT(ctrl_c) 处理器，没有处理 SIGTERM；而 PID 1 未注册处理器的信号
+    # 会被内核忽略。默认的 docker stop 发 SIGTERM，会白等 stop_grace_period 后被 SIGKILL。
+    # 这里显式改用 SIGINT，让 with_graceful_shutdown 正常执行 destroy_all()。
+    stop_signal: SIGINT
+    stop_grace_period: 20s
+
+    # 以 tini 作 PID 1：回收僵尸进程，并把信号转发给应用
+    init: true
+
+    ports:
+      - "${SIME_ASR_TTS_PORT:-9999}:9999"
+
+    environment:
+      # 工作目录是 /app，默认就会读 ./config.yaml；显式写出来便于排错
+      SIME_CONFIG: /app/config.yaml
+      # 覆盖 config.yaml 的 logging.level / logging.filter
+      RUST_LOG: "${RUST_LOG:-info}"
+      # 密钥优先走环境变量（config.yaml 里可保留占位值）
+      DASHSCOPE_API_KEY: "${DASHSCOPE_API_KEY:-}"
+      VLLM_API_KEY: "${VLLM_API_KEY:-}"
+      # 仅在健康检查地址与默认值不同时才需要（容器内 9999 固定，一般不用配）
+      # SIME_HEALTHCHECK_URL: "http://127.0.0.1:9999/voice/diagnose"
+      TZ: Asia/Shanghai
+
+    volumes:
+      # 配置只读挂载；config.yaml 在 .dockerignore 里，不会进镜像
+      - ./config.yaml:/app/config.yaml:ro
+      # 日志目录：config.yaml 里 logging.file 写相对路径时落在 /app/logs
+      - ./logs:/app/logs
+
+    extra_hosts:
+      # Linux 下让容器能解析宿主机（Docker Desktop 自带该解析，重复声明无害）
+      - "host.docker.internal:host-gateway"
+
+    # 应用自身已做按大小/天数轮转，容器日志再做一层兜底，避免 json-file 无限增长
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+    # 显式声明，与镜像内 HEALTHCHECK 等价。
+    # 注意：/voice/diagnose 只返回配置快照 + 固定 healthy:true，属于「存活探针」，
+    # 不会因 provider 不可用而失败——这是刻意的，避免 vLLM 抖动导致容器被重启。
+    # 想要「就绪探针」（provider 真连得上）请另配一个探测 /voice/health 且解析 body 的脚本。
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - curl -fsS "$${SIME_HEALTHCHECK_URL:-http://127.0.0.1:9999/voice/diagnose}" >/dev/null || exit 1
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
