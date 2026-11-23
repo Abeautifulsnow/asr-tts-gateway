@@ -1072,7 +1072,7 @@ mod tests {
             is_first_batch: false,
             response_activity_timeout: Duration::from_millis(15_000),
             base_url: "wss://test.example.com".to_string(),
-            api_key: "test-key".to_string(),
+            api_key: String::new(),
             model: "test-model".to_string(),
             finish_requested: true,
             finish_sent: false,
