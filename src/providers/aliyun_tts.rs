@@ -39,12 +39,19 @@ struct ConnectSnapshot {
     voice: String,
     instructions: String,
     sample_rate: u32,
+    update_event_id: String,
 }
 
 struct Inner {
     ws: Option<WsSink>,
+    /// Socket 已建立。
     is_ready: bool,
+    /// 服务端已确认 `session.update`（收到 `session.updated`）。
+    /// 只有 session 就绪后才允许提交文本，否则 DashScope 会静默丢弃。
+    session_ready: bool,
     is_sending: bool,
+    /// 客户端事件序号，用于生成唯一 `event_id`。
+    event_seq: u64,
     current_voice: String,
     current_instructions: String,
     sample_rate: u32,
@@ -85,6 +92,9 @@ const BATCH_DELAY_FIRST_MS: u64 = 50;
 const BATCH_DELAY_FOLLOW_MS: u64 = 150;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SENTENCE_RETRIES: u32 = 1;
+/// 等待 `session.updated` 的上限。超时后强制视为就绪并 flush，
+/// 最坏情况退化到「不等确认」的旧行为，不会永久卡住。
+const SESSION_READY_FALLBACK: Duration = Duration::from_millis(300);
 
 impl AliyunTtsProvider {
     pub fn new(config: &AppConfig) -> Self {
@@ -95,7 +105,9 @@ impl AliyunTtsProvider {
             inner: Arc::new(Mutex::new(Inner {
                 ws: None,
                 is_ready: false,
+                session_ready: false,
                 is_sending: false,
+                event_seq: 0,
                 current_voice: config.aliyun_tts_voice.clone(),
                 current_instructions: String::new(),
                 sample_rate: 24000,
@@ -126,6 +138,13 @@ impl AliyunTtsProvider {
                 error_handlers: Vec::new(),
             })),
         }
+    }
+
+    /// DashScope realtime 要求客户端事件携带唯一 `event_id`。
+    /// 缺失时会出现 COMMON_ERROR，或返回 `response.done` 但没有任何 `audio.delta`。
+    fn next_event_id(inner: &mut Inner) -> String {
+        inner.event_seq = inner.event_seq.wrapping_add(1);
+        format!("evt_{}", inner.event_seq)
     }
 
     async fn do_connect(&self, inner: &mut Inner) -> ProviderResult<()> {
@@ -167,16 +186,24 @@ impl AliyunTtsProvider {
 
         inner.ws = Some(ws_write);
         inner.is_ready = true;
+        inner.session_ready = false;
 
+        let event_id = Self::next_event_id(inner);
+        // 空 instructions 时整个 key 必须省略；
+        // 传 null 会被 DashScope 回显成字符串 "null"。
+        let mut session = serde_json::json!({
+            "mode": "commit",
+            "voice": inner.current_voice.clone(),
+            "response_format": "pcm",
+            "sample_rate": inner.sample_rate,
+        });
+        if !inner.current_instructions.is_empty() {
+            session["instructions"] = serde_json::json!(inner.current_instructions);
+        }
         let config = serde_json::json!({
             "type": "session.update",
-            "session": {
-                "mode": "commit",
-                "voice": inner.current_voice,
-                "response_format": "pcm",
-                "sample_rate": inner.sample_rate,
-                "instructions": if inner.current_instructions.is_empty() { None } else { Some(&inner.current_instructions) }
-            }
+            "event_id": event_id,
+            "session": session,
         });
 
         if let Some(ws) = inner.ws.as_mut() {
@@ -188,6 +215,7 @@ impl AliyunTtsProvider {
         let conn_id = inner.current_request_id;
         tracing::info!("Aliyun TTS WebSocket connected");
         Self::spawn_message_loop(inner_arc.clone(), ws_read, conn_id);
+        Self::spawn_session_ready_fallback(inner_arc.clone(), conn_id);
         Ok(())
     }
 
@@ -198,7 +226,7 @@ impl AliyunTtsProvider {
         model: &str,
     ) -> ProviderResult<bool> {
         let snapshot = {
-            let guard = inner.lock().await;
+            let mut guard = inner.lock().await;
             if guard.is_ready && guard.ws.is_some() {
                 return Ok(true);
             }
@@ -208,6 +236,7 @@ impl AliyunTtsProvider {
                 voice: guard.current_voice.clone(),
                 instructions: guard.current_instructions.clone(),
                 sample_rate: guard.sample_rate,
+                update_event_id: Self::next_event_id(&mut guard),
             }
         };
 
@@ -229,15 +258,19 @@ impl AliyunTtsProvider {
         };
         let (mut ws_write, ws_read) = ws.split();
 
+        let mut session = serde_json::json!({
+            "mode": "commit",
+            "voice": snapshot.voice.clone(),
+            "response_format": "pcm",
+            "sample_rate": snapshot.sample_rate,
+        });
+        if !snapshot.instructions.is_empty() {
+            session["instructions"] = serde_json::json!(snapshot.instructions);
+        }
         let config = serde_json::json!({
             "type": "session.update",
-            "session": {
-                "mode": "commit",
-                "voice": snapshot.voice,
-                "response_format": "pcm",
-                "sample_rate": snapshot.sample_rate,
-                "instructions": if snapshot.instructions.is_empty() { None } else { Some(snapshot.instructions.as_str()) }
-            }
+            "event_id": snapshot.update_event_id,
+            "session": session,
         });
         ws_write
             .send(Message::Text(config.to_string().into()))
@@ -266,8 +299,11 @@ impl AliyunTtsProvider {
         }
         guard.ws = Some(ws_write);
         guard.is_ready = true;
+        guard.session_ready = false;
         tracing::info!("Aliyun TTS WebSocket connected");
-        Self::spawn_message_loop(inner.clone(), ws_read, snapshot.request_id);
+        let conn_id = snapshot.request_id;
+        Self::spawn_message_loop(inner.clone(), ws_read, conn_id);
+        Self::spawn_session_ready_fallback(inner.clone(), conn_id);
         Ok(true)
     }
 
@@ -291,7 +327,7 @@ impl AliyunTtsProvider {
             }
             return Ok(());
         }
-        if guard.ws.is_none() || !guard.is_ready || guard.is_sending {
+        if guard.ws.is_none() || !guard.is_ready || !guard.session_ready || guard.is_sending {
             return Ok(());
         }
 
@@ -311,8 +347,17 @@ impl AliyunTtsProvider {
         guard.is_sending = true;
         guard.is_first_batch = false;
 
-        let msg = serde_json::json!({ "type": "input_text_buffer.append", "text": sentence.text });
-        let commit = serde_json::json!({ "type": "input_text_buffer.commit" });
+        let append_event_id = Self::next_event_id(&mut guard);
+        let commit_event_id = Self::next_event_id(&mut guard);
+        let msg = serde_json::json!({
+            "type": "input_text_buffer.append",
+            "event_id": append_event_id,
+            "text": sentence.text
+        });
+        let commit = serde_json::json!({
+            "type": "input_text_buffer.commit",
+            "event_id": commit_event_id
+        });
 
         if let Some(ws) = guard.ws.as_mut() {
             ws.send(Message::Text(msg.to_string().into()))
@@ -347,7 +392,8 @@ impl AliyunTtsProvider {
             return Ok(false);
         }
 
-        let msg = serde_json::json!({ "type": "session.finish" });
+        let event_id = Self::next_event_id(guard);
+        let msg = serde_json::json!({ "type": "session.finish", "event_id": event_id });
         if let Some(ws) = guard.ws.as_mut() {
             ws.send(Message::Text(msg.to_string().into()))
                 .await
@@ -378,6 +424,7 @@ impl AliyunTtsProvider {
     fn reset_connection_state(guard: &mut Inner, clear_queue: bool) {
         guard.ws = None;
         guard.is_ready = false;
+        guard.session_ready = false;
         guard.is_sending = false;
         Self::clear_active_sentence(guard);
         if clear_queue {
@@ -476,6 +523,7 @@ impl AliyunTtsProvider {
         // Drop the stale connection so the next flush reconnects on a fresh WebSocket.
         guard.ws = None;
         guard.is_ready = false;
+        guard.session_ready = false;
         true
     }
 
@@ -587,6 +635,25 @@ impl AliyunTtsProvider {
         })
     }
 
+    /// 兜底：服务端若在 `SESSION_READY_FALLBACK` 内没回 `session.updated`，
+    /// 强制视为就绪并继续，避免整条链路永久卡在守卫上。
+    fn spawn_session_ready_fallback(inner: Arc<Mutex<Inner>>, conn_id: u32) {
+        spawn_logged("aliyun_tts_session_ready_fallback", async move {
+            tokio::time::sleep(SESSION_READY_FALLBACK).await;
+            let mut guard = inner.lock().await;
+            if guard.current_request_id != conn_id || guard.session_ready {
+                return;
+            }
+            tracing::warn!(
+                "Aliyun TTS did not receive session.updated within {}ms; forcing session ready",
+                SESSION_READY_FALLBACK.as_millis()
+            );
+            guard.session_ready = true;
+            drop(guard);
+            let _ = Self::flush_batch(&inner).await;
+        });
+    }
+
     /// 后台消息接收循环
     fn spawn_message_loop(inner: Arc<Mutex<Inner>>, mut ws_read: WsRead, conn_id: u32) {
         spawn_logged("aliyun_tts_reader", async move {
@@ -600,6 +667,11 @@ impl AliyunTtsProvider {
                             Err(_) => continue,
                         };
                         let event_type = event["type"].as_str().unwrap_or("");
+                        if event_type.is_empty() {
+                            // DashScope 的错误帧不一定带 type，直接丢掉会让真正的原因永远不可见。
+                            let preview: String = text.chars().take(600).collect();
+                            tracing::warn!("Aliyun TTS 无法识别的事件: {preview}");
+                        }
                         tracing::debug!("Aliyun TTS event: {event_type}");
 
                         match event_type {
@@ -668,6 +740,17 @@ impl AliyunTtsProvider {
                                         Self::fail_current_session_locked(&mut guard, e);
                                         break;
                                     }
+                                }
+                            }
+                            "session.updated" => {
+                                let mut guard = inner.lock().await;
+                                if guard.current_request_id != conn_id {
+                                    continue;
+                                }
+                                if !guard.session_ready {
+                                    guard.session_ready = true;
+                                    drop(guard);
+                                    let _ = Self::flush_batch(&inner).await;
                                 }
                             }
                             "session.finished" => {
@@ -895,7 +978,7 @@ impl TtsProvider for AliyunTtsProvider {
             if !guard.finish_requested {
                 return Ok(());
             }
-            if guard.ws.is_none() || !guard.is_ready {
+            if guard.ws.is_none() || !guard.is_ready || !guard.session_ready {
                 return Ok(());
             }
             if !guard.is_sending && !guard.sentence_queue.is_empty() {
@@ -1052,7 +1135,9 @@ mod tests {
         Inner {
             ws: None,
             is_ready: true,
+            session_ready: true,
             is_sending: true,
+            event_seq: 0,
             current_voice: "Cherry".to_string(),
             current_instructions: String::new(),
             sample_rate: 24000,
