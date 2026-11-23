@@ -28,6 +28,7 @@ pub struct AppConfig {
     pub vllm_tts_voice: String,
     pub vllm_max_concurrent: usize,
     pub vllm_asr_timeout_seconds: u64,
+    pub vllm_tts_timeout_seconds: u64,
 
     // 阿里云
     pub dashscope_api_key: String,
@@ -317,6 +318,8 @@ struct VllmConfig {
     max_concurrent: usize,
     #[serde(default = "default_vllm_asr_timeout_seconds")]
     asr_timeout_seconds: u64,
+    #[serde(default = "default_vllm_tts_timeout_seconds")]
+    tts_timeout_seconds: u64,
 }
 
 impl Default for VllmConfig {
@@ -330,6 +333,7 @@ impl Default for VllmConfig {
             tts_voice: default_vllm_tts_voice(),
             max_concurrent: default_vllm_max_concurrent(),
             asr_timeout_seconds: default_vllm_asr_timeout_seconds(),
+            tts_timeout_seconds: default_vllm_tts_timeout_seconds(),
         }
     }
 }
@@ -481,6 +485,11 @@ fn default_vllm_asr_timeout_seconds() -> u64 {
     15
 }
 
+/// 流式响应的整体时长上限：覆盖建连、首包等待与逐段音频读尽的全部时间。
+fn default_vllm_tts_timeout_seconds() -> u64 {
+    120
+}
+
 fn default_aliyun_asr_model() -> String {
     "qwen3-asr-flash-realtime".to_string()
 }
@@ -584,6 +593,7 @@ impl From<YamlConfig> for AppConfig {
             vllm_tts_voice: value.vllm.tts_voice,
             vllm_max_concurrent: value.vllm.max_concurrent,
             vllm_asr_timeout_seconds: value.vllm.asr_timeout_seconds,
+            vllm_tts_timeout_seconds: value.vllm.tts_timeout_seconds,
 
             dashscope_api_key: normalize_optional_string(value.aliyun.dashscope_api_key)
                 .unwrap_or_default(),
@@ -703,6 +713,7 @@ vllm:
   tts_voice: vllm-voice
   max_concurrent: 7
   asr_timeout_seconds: 42
+  tts_timeout_seconds: 90
 aliyun:
   dashscope_api_key: test-key
   asr_model: aliyun-asr
@@ -749,6 +760,7 @@ audio:
         assert_eq!(config.asr_stable_duration_ms, 900);
         assert_eq!(config.asr_silence_timeout_ms, 5000);
         assert_eq!(config.vllm_asr_timeout_seconds, 42);
+        assert_eq!(config.vllm_tts_timeout_seconds, 90);
         assert_eq!(config.asr_endpoint_silence_ms, 700);
         assert_eq!(config.asr_max_utterance_ms, 30_000);
         assert_eq!(config.asr_energy_threshold, 0.02);
@@ -774,6 +786,7 @@ audio:
         assert_eq!(config.asr_stable_duration_ms, 1200);
         assert_eq!(config.asr_silence_timeout_ms, 8000);
         assert_eq!(config.vllm_asr_timeout_seconds, 15);
+        assert_eq!(config.vllm_tts_timeout_seconds, 120);
         assert_eq!(config.asr_endpoint_silence_ms, 0);
         assert_eq!(config.asr_max_utterance_ms, 0);
         assert_eq!(config.asr_energy_threshold, 0.01);
@@ -793,6 +806,7 @@ vllm:
 
         assert_eq!(config.asr_endpoint_silence_ms, 600);
         assert_eq!(config.vllm_asr_timeout_seconds, 30);
+        assert_eq!(config.vllm_tts_timeout_seconds, 120);
         // 未声明的字段保持默认值
         assert_eq!(config.asr_silence_timeout_ms, 8000);
         assert_eq!(config.asr_max_utterance_ms, 0);

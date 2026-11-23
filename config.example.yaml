@@ -44,6 +44,10 @@ vllm:
   # CPU inference and first-request model loading can take far longer than a
   # short GPU batch; raise this before blaming the provider for timeouts.
   asr_timeout_seconds: 15
+  # Overall timeout for a streaming POST /v1/audio/speech, in seconds.
+  # Covers connect, first-byte wait and draining every audio chunk. Sentences
+  # are synthesized sequentially, so a long reply can legitimately take a while.
+  tts_timeout_seconds: 120
 
 aliyun:
   # Prefer setting DASHSCOPE_API_KEY in the process environment for deployed secrets.

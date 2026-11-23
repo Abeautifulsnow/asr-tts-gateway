@@ -17,7 +17,7 @@ use crate::providers::{
 };
 use crate::task::spawn_logged;
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+// 请求整体超时由 `vllm.tts_timeout_seconds` 控制，避免硬编码。
 
 struct PendingSentence {
     sentence_id: u32,
@@ -59,7 +59,8 @@ impl VllmTtsProvider {
             model: config.vllm_tts_model.clone(),
             api_key: config.vllm_api_key.clone(),
             client: reqwest::Client::builder()
-                .timeout(REQUEST_TIMEOUT)
+                // 下限 1s：配置误写 0 时不应退化为立即超时。
+                .timeout(Duration::from_secs(config.vllm_tts_timeout_seconds.max(1)))
                 .build()
                 .expect("failed to build reqwest client"),
             inner: Arc::new(Mutex::new(Inner {
@@ -158,6 +159,29 @@ impl VllmTtsProvider {
             let guard = inner.lock().await;
             if guard.current_request_id == request_id {
                 let err = ProviderError::external(format!("TTS failed: {status} {body_text}"));
+                for cb in &guard.error_handlers {
+                    cb(err.clone());
+                }
+            }
+            return;
+        }
+
+        // 200 也可能是错误体（模型名不匹配、参数不支持）。
+        // 不校验就会把 JSON 当成 PCM 直接播成噪音。
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if content_type.contains("json") || content_type.starts_with("text/") {
+            let body_text = resp.text().await.unwrap_or_default();
+            let guard = inner.lock().await;
+            if guard.current_request_id == request_id {
+                let preview: String = body_text.chars().take(500).collect();
+                let err = ProviderError::external(format!(
+                    "TTS 返回非音频响应（Content-Type: {content_type}）: {preview}"
+                ));
                 for cb in &guard.error_handlers {
                     cb(err.clone());
                 }
@@ -281,58 +305,61 @@ impl TtsProvider for VllmTtsProvider {
 
         let url = format!("{}/v1/audio/speech", self.base_url);
         let total = sentences.len();
+        let model = self.model.clone();
+        let api_key = self.api_key.clone();
+        let client = self.client.clone();
 
-        for (i, s) in sentences.into_iter().enumerate() {
-            let body = Self::build_request_body(
-                &self.model,
-                &s.text,
-                &voice,
-                &task_type,
-                &language,
-                &instructions,
-                &ref_audio,
-                &ref_text,
-            );
-
-            let is_last_sentence = i == total - 1;
+        // 逐句串行合成。vLLM-Omni 的流式 PCM 没有句间对齐信息，
+        // 并发发送会让 chunk 交错到达，前端无法还原正确顺序；
+        // 同一句拆出的多个 fragment 也会互相穿插。
+        spawn_logged("vllm_tts_http_stream", {
             let inner = self.inner.clone();
-            let client = self.client.clone();
-            let req_url = url.clone();
-            let key = self.api_key.clone();
+            async move {
+                for (i, sentence) in sentences.into_iter().enumerate() {
+                    // barge-in / 新请求到来时立刻放弃剩余句子。
+                    {
+                        let guard = inner.lock().await;
+                        if guard.current_request_id != request_id {
+                            return;
+                        }
+                    }
 
-            spawn_logged("vllm_tts_http_stream", {
-                let inner2 = inner.clone();
-                async move {
+                    let body = Self::build_request_body(
+                        &model,
+                        &sentence.text,
+                        &voice,
+                        &task_type,
+                        &language,
+                        &instructions,
+                        &ref_audio,
+                        &ref_text,
+                    );
+
                     Self::stream_sentence(
-                        client,
-                        req_url,
+                        client.clone(),
+                        url.clone(),
                         body,
-                        key,
-                        s.sentence_id,
-                        s.is_last_fragment,
+                        api_key.clone(),
+                        sentence.sentence_id,
+                        sentence.is_last_fragment,
                         request_id,
-                        inner2.clone(),
+                        inner.clone(),
                     )
                     .await;
 
-                    if is_last_sentence {
-                        let guard = inner2.lock().await;
+                    if i + 1 == total {
+                        let mut guard = inner.lock().await;
                         if guard.current_request_id == request_id {
+                            // 整批合成结束，归还并发额度。
+                            guard.active_permit = None;
                             for cb in &guard.session_done_handlers {
                                 cb();
                             }
                         }
                     }
                 }
-            });
-
-            // Sequential: wait a tiny bit so chunks arrive in order
-            if i < total - 1 {
-                // Don't actually wait — the sentences are sequential by design,
-                // but we spawn them sequentially so each starts after the previous
-                // response begins streaming. We await inside the task.
             }
-        }
+        });
 
         Ok(())
     }
