@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
@@ -204,6 +204,8 @@ impl VllmTtsProvider {
         }
 
         let mut stream = resp.bytes_stream();
+        // 保留跨 chunk 的半个样本，保证交给前端的块长度恒为偶数。
+        let mut pending = BytesMut::new();
         while let Some(chunk_result) = stream.next().await {
             match chunk_result {
                 Ok(chunk) => {
@@ -211,9 +213,10 @@ impl VllmTtsProvider {
                     if guard.current_request_id != request_id {
                         return;
                     }
-                    let audio_bytes = chunk;
-                    for cb in &guard.audio_chunk_handlers {
-                        cb(audio_bytes.clone(), sentence_id);
+                    if let Some(audio_bytes) = take_aligned_pcm(&mut pending, &chunk) {
+                        for cb in &guard.audio_chunk_handlers {
+                            cb(audio_bytes.clone(), sentence_id);
+                        }
                     }
                 }
                 Err(e) => {
@@ -228,6 +231,15 @@ impl VllmTtsProvider {
             }
         }
 
+        // 流结束时残留的 1 个字节配不成一个 16-bit 样本，只能丢弃；
+        // 分句边界上必须清空，否则会错位到下一句。
+        if !pending.is_empty() {
+            tracing::debug!(
+                "[sentence {sentence_id}] dropping {} trailing byte(s) that cannot form a 16-bit sample",
+                pending.len()
+            );
+        }
+
         let guard = inner.lock().await;
         if guard.current_request_id == request_id && is_last_fragment {
             for cb in &guard.sentence_done_handlers {
@@ -235,6 +247,20 @@ impl VllmTtsProvider {
             }
         }
     }
+}
+
+/// 把任意长度的 PCM 分片拼成 16-bit 对齐的块。
+///
+/// HTTP 流的分片边界不保证落在采样边界上：直接把奇数字节交给前端会让
+/// `new Int16Array(buf)` 抛 RangeError，或者在累积解码时让后续样本整体
+/// 错位半个样本。这里保留最后 1 个字节等下一片补齐，返回值长度恒为偶数。
+fn take_aligned_pcm(pending: &mut BytesMut, chunk: &[u8]) -> Option<Bytes> {
+    pending.extend_from_slice(chunk);
+    let aligned = pending.len() - pending.len() % 2;
+    if aligned == 0 {
+        return None;
+    }
+    Some(pending.split_to(aligned).freeze())
 }
 
 #[async_trait]
@@ -458,7 +484,43 @@ impl TtsProvider for VllmTtsProvider {
 
 #[cfg(test)]
 mod tests {
+    use super::take_aligned_pcm;
     use super::VllmTtsProvider;
+    use bytes::{Bytes, BytesMut};
+
+    #[test]
+    fn aligned_pcm_passes_even_chunks_intact() {
+        let mut pending = BytesMut::new();
+        let out = take_aligned_pcm(&mut pending, &[1, 2, 3, 4]).expect("aligned chunk");
+
+        assert_eq!(out, Bytes::from_static(&[1, 2, 3, 4]));
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn odd_chunk_holds_trailing_byte_for_next_chunk() {
+        let mut pending = BytesMut::new();
+
+        let first = take_aligned_pcm(&mut pending, &[1, 2, 3]).expect("even prefix");
+        assert_eq!(first, Bytes::from_static(&[1, 2]));
+        assert_eq!(pending.as_ref(), &[3]);
+
+        let second = take_aligned_pcm(&mut pending, &[4, 5]).expect("aligned after merge");
+        assert_eq!(second, Bytes::from_static(&[3, 4]));
+        assert_eq!(pending.as_ref(), &[5]);
+    }
+
+    #[test]
+    fn single_byte_chunks_never_emit_half_a_sample() {
+        let mut pending = BytesMut::new();
+
+        assert!(take_aligned_pcm(&mut pending, &[0x11]).is_none());
+        assert_eq!(pending.as_ref(), &[0x11]);
+
+        let out = take_aligned_pcm(&mut pending, &[0x22]).expect("now aligned");
+        assert_eq!(out, Bytes::from_static(&[0x11, 0x22]));
+        assert!(pending.is_empty());
+    }
 
     fn build(
         task_type: &str,
