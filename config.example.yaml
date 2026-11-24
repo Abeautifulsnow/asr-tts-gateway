@@ -39,6 +39,21 @@ vllm:
   asr_model: Qwen/Qwen3-ASR-1.7B
   tts_model: Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice
   tts_voice: vivian
+  # Voices accepted by the current TTS checkpoint (case-insensitive).
+  # The session layer validates the frontend-provided voice against this list
+  # and falls back to `tts_voice` instead of forwarding an unknown name
+  # (e.g. DashScope's `Cherry`) to vLLM, which would 400 on every sentence.
+  # An empty list disables validation and passes the frontend value through.
+  tts_supported_voices:
+    - aiden
+    - dylan
+    - eric
+    - ono_anna
+    - ryan
+    - serena
+    - sohee
+    - uncle_fu
+    - vivian
   max_concurrent: 50
   # Per-request timeout for POST /v1/audio/transcriptions, in seconds.
   # CPU inference and first-request model loading can take far longer than a

@@ -100,6 +100,8 @@ async fn diagnose(State(state): State<AppState>) -> impl IntoResponse {
                 "asrModel": config.vllm_asr_model,
                 "ttsModel": config.vllm_tts_model,
                 "ttsVoice": config.vllm_tts_voice,
+                // 前端应在 vllm 模式下只用这里的音色，避免把阿里云音色透传过来。
+                "supportedVoices": config.vllm_tts_supported_voices,
                 "maxConcurrent": config.vllm_max_concurrent,
             },
             "aliyun": {
@@ -117,12 +119,29 @@ async fn diagnose(State(state): State<AppState>) -> impl IntoResponse {
     }))
 }
 
-async fn tts_info() -> impl IntoResponse {
+async fn tts_info(State(state): State<AppState>) -> impl IntoResponse {
+    let config = state.factory.config();
+    let is_aliyun = config.voice_mode == "aliyun";
+    let default_voice = if is_aliyun {
+        &config.aliyun_tts_voice
+    } else {
+        &config.vllm_tts_voice
+    };
+    // aliyun 的音色集合由 DashScope 决定且随模型变化，本地不维护，只能让前端透传。
+    let supported_voices: &[String] = if is_aliyun {
+        &[]
+    } else {
+        &config.vllm_tts_supported_voices
+    };
+
     Json(serde_json::json!({
         "message": "TTS is available via WebSocket (/audio namespace) and HTTP (POST /v1/audio/speech).",
+        "mode": state.factory.current_mode(),
+        "defaultVoice": default_voice,
+        "supportedVoices": supported_voices,
         "modes": ["CustomVoice", "VoiceDesign", "Base"],
         "voices": {
-            "CustomVoice": ["vivian", "ryan", "aiden"],
+            "CustomVoice": supported_voices,
             "VoiceDesign": "Natural language voice description",
             "Base": "Voice cloning with reference audio",
         },

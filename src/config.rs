@@ -26,6 +26,9 @@ pub struct AppConfig {
     pub vllm_asr_model: String,
     pub vllm_tts_model: String,
     pub vllm_tts_voice: String,
+    /// 当前 TTS 模型接受的音色白名单（匹配时大小写不敏感）。
+    /// 空列表 = 不校验，前端传入的音色原样透传。
+    pub vllm_tts_supported_voices: Vec<String>,
     pub vllm_max_concurrent: usize,
     pub vllm_asr_timeout_seconds: u64,
     pub vllm_tts_timeout_seconds: u64,
@@ -318,6 +321,8 @@ struct VllmConfig {
     tts_model: String,
     #[serde(default = "default_vllm_tts_voice")]
     tts_voice: String,
+    #[serde(default = "default_vllm_tts_supported_voices")]
+    tts_supported_voices: Vec<String>,
     #[serde(default = "default_vllm_max_concurrent")]
     max_concurrent: usize,
     #[serde(default = "default_vllm_asr_timeout_seconds")]
@@ -344,6 +349,7 @@ impl Default for VllmConfig {
             asr_model: default_vllm_asr_model(),
             tts_model: default_vllm_tts_model(),
             tts_voice: default_vllm_tts_voice(),
+            tts_supported_voices: default_vllm_tts_supported_voices(),
             max_concurrent: default_vllm_max_concurrent(),
             asr_timeout_seconds: default_vllm_asr_timeout_seconds(),
             tts_timeout_seconds: default_vllm_tts_timeout_seconds(),
@@ -486,6 +492,26 @@ fn default_vllm_tts_model() -> String {
 
 fn default_vllm_tts_voice() -> String {
     "vivian".to_string()
+}
+
+/// Qwen3-TTS CustomVoice 内置音色。阿里云音色（Cherry / Maia 等）不在其中，
+/// 前端遗留值必须被拦下，否则每合成一句就是一次 400。
+fn default_vllm_tts_supported_voices() -> Vec<String> {
+    [
+        "aiden", "dylan", "eric", "ono_anna", "ryan", "serena", "sohee", "uncle_fu", "vivian",
+    ]
+    .iter()
+    .map(|voice| voice.to_string())
+    .collect()
+}
+
+/// 音色列表清洗：去掉首尾空白与空项，保留配置里的大小写作为规范写法。
+fn sanitize_voice_list(voices: Vec<String>) -> Vec<String> {
+    voices
+        .into_iter()
+        .map(|voice| voice.trim().to_string())
+        .filter(|voice| !voice.is_empty())
+        .collect()
 }
 
 fn default_vllm_max_concurrent() -> usize {
@@ -635,6 +661,7 @@ impl From<YamlConfig> for AppConfig {
             vllm_asr_model: value.vllm.asr_model,
             vllm_tts_model: value.vllm.tts_model,
             vllm_tts_voice: value.vllm.tts_voice,
+            vllm_tts_supported_voices: sanitize_voice_list(value.vllm.tts_supported_voices),
             vllm_max_concurrent: value.vllm.max_concurrent,
             vllm_asr_timeout_seconds: value.vllm.asr_timeout_seconds,
             vllm_tts_timeout_seconds: value.vllm.tts_timeout_seconds,
@@ -827,6 +854,10 @@ audio:
         assert_eq!(config.vllm_asr_base_url, "http://localhost:8001");
         assert_eq!(config.vllm_tts_base_url, "http://localhost:8002");
         assert_eq!(config.vllm_tts_voice, "vivian");
+        assert_eq!(config.vllm_tts_supported_voices.len(), 9);
+        assert!(config
+            .vllm_tts_supported_voices
+            .contains(&"vivian".to_string()));
         assert_eq!(config.asr_sample_rate, 16000);
         assert_eq!(config.aliyun_asr_silence_duration_ms, 1200);
         assert_eq!(config.asr_stable_duration_ms, 1200);
@@ -914,6 +945,41 @@ session:
         );
 
         assert!(result.is_err(), "legacy session.asr_* key must be rejected");
+    }
+
+    #[test]
+    fn vllm_supported_voices_override_and_sanitize() {
+        let config = AppConfig::from_yaml_str(
+            r#"
+server:
+  voice_mode: vllm
+vllm:
+  tts_supported_voices:
+    - aiden
+    - "  Ryan  "
+    - ""
+    - serena
+"#,
+        )
+        .expect("parse config");
+
+        assert_eq!(
+            config.vllm_tts_supported_voices,
+            vec!["aiden", "Ryan", "serena"]
+        );
+    }
+
+    #[test]
+    fn empty_supported_voices_disables_validation() {
+        let config = AppConfig::from_yaml_str(
+            r#"
+vllm:
+  tts_supported_voices: []
+"#,
+        )
+        .expect("parse config");
+
+        assert!(config.vllm_tts_supported_voices.is_empty());
     }
 
     #[test]

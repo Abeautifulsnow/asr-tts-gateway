@@ -38,12 +38,40 @@ static RE_DECIMAL: LazyLock<regex::Regex> =
 static RE_SPACE: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"\s+").expect("valid whitespace regex"));
 
-fn resolve_tts_voice(requested_voice: Option<&str>, default_tts_voice: &str) -> String {
-    requested_voice
+/// 解析本次会话的 TTS 音色。
+///
+/// - 前端未传或只传空白 → 用当前 provider 的默认音色；
+/// - 配置了白名单且命中（大小写不敏感）→ 用白名单里的规范写法；
+/// - 配置了白名单但未命中 → 告警并回退默认音色，避免 provider 每句都 400；
+/// - 白名单为空 → 不校验，原样透传（如 aliyun 模式）。
+fn resolve_tts_voice(
+    requested_voice: Option<&str>,
+    default_tts_voice: &str,
+    supported_voices: &[String],
+) -> String {
+    let Some(requested) = requested_voice
         .map(str::trim)
         .filter(|voice| !voice.is_empty())
-        .unwrap_or(default_tts_voice)
-        .to_string()
+    else {
+        return default_tts_voice.to_string();
+    };
+
+    if supported_voices.is_empty() {
+        return requested.to_string();
+    }
+
+    if let Some(canonical) = supported_voices
+        .iter()
+        .find(|voice| voice.eq_ignore_ascii_case(requested))
+    {
+        return canonical.clone();
+    }
+
+    tracing::warn!(
+        "ignoring unsupported TTS voice `{requested}`, falling back to `{default_tts_voice}`; supported: {}",
+        supported_voices.join(", ")
+    );
+    default_tts_voice.to_string()
 }
 
 // ── 静音超时原因 ─────────────────────────────────────────
@@ -69,6 +97,8 @@ pub struct VoiceSessionConfig {
     pub asr_sample_rate: u32,
     pub tts_sample_rate: u32,
     pub default_tts_voice: String,
+    /// 当前 provider 接受的音色白名单（大小写不敏感）。空 = 不校验。
+    pub supported_tts_voices: Vec<String>,
     pub stable_duration_ms: u64,
     pub silence_timeout_ms: u64,
     /// 检测到语音后，连续静音超过该值即判定「说完」。0 = 关闭，沿用固定窗口。
@@ -153,7 +183,11 @@ impl VoiceSession {
         tts_provider: Arc<dyn TtsProvider>,
         config: VoiceSessionConfig,
     ) -> Self {
-        let voice = resolve_tts_voice(options.voice.as_deref(), &config.default_tts_voice);
+        let voice = resolve_tts_voice(
+            options.voice.as_deref(),
+            &config.default_tts_voice,
+            &config.supported_tts_voices,
+        );
         let instructions = options.instructions.clone();
 
         // 配置 ASR provider
@@ -991,6 +1025,7 @@ mod tests {
             asr_sample_rate: 16000,
             tts_sample_rate: 24000,
             default_tts_voice: default_tts_voice.to_string(),
+            supported_tts_voices: Vec::new(),
             stable_duration_ms: 1200,
             silence_timeout_ms,
             // 默认关闭能量断句，保持历史测试语义不变
@@ -1011,16 +1046,49 @@ mod tests {
         }
     }
 
+    fn vllm_voices() -> Vec<String> {
+        vec![
+            "aiden".to_string(),
+            "ryan".to_string(),
+            "vivian".to_string(),
+        ]
+    }
+
     #[test]
-    fn resolve_tts_voice_prefers_frontend_override() {
-        assert_eq!(resolve_tts_voice(Some("Cherry"), "vivian"), "Cherry");
+    fn resolve_tts_voice_prefers_supported_frontend_override() {
+        assert_eq!(
+            resolve_tts_voice(Some("ryan"), "vivian", &vllm_voices()),
+            "ryan"
+        );
+    }
+
+    #[test]
+    fn resolve_tts_voice_normalizes_case_using_config_spelling() {
+        assert_eq!(
+            resolve_tts_voice(Some("Ryan"), "vivian", &vllm_voices()),
+            "ryan"
+        );
+    }
+
+    #[test]
+    fn resolve_tts_voice_falls_back_for_unsupported_frontend_voice() {
+        // 前端遗留的 DashScope 音色不能再透传给 vLLM，否则每句 TTS 都 400。
+        assert_eq!(
+            resolve_tts_voice(Some("Cherry"), "vivian", &vllm_voices()),
+            "vivian"
+        );
+    }
+
+    #[test]
+    fn resolve_tts_voice_passes_through_when_no_allowlist() {
+        assert_eq!(resolve_tts_voice(Some("Cherry"), "vivian", &[]), "Cherry");
     }
 
     #[test]
     fn resolve_tts_voice_uses_default_when_missing_or_blank() {
-        assert_eq!(resolve_tts_voice(None, "Cherry"), "Cherry");
-        assert_eq!(resolve_tts_voice(Some(""), "Cherry"), "Cherry");
-        assert_eq!(resolve_tts_voice(Some("  "), "Cherry"), "Cherry");
+        assert_eq!(resolve_tts_voice(None, "Cherry", &[]), "Cherry");
+        assert_eq!(resolve_tts_voice(Some(""), "Cherry", &[]), "Cherry");
+        assert_eq!(resolve_tts_voice(Some("  "), "Cherry", &[]), "Cherry");
     }
 
     #[test]

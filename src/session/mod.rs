@@ -70,6 +70,17 @@ fn default_tts_voice_for_mode(config: &crate::config::AppConfig) -> &str {
     }
 }
 
+/// 当前模式下的音色白名单。
+///
+/// aliyun 的音色集合由 DashScope 侧决定、且随模型变化，本地不维护，保持透传；
+/// vllm 侧用配置里的 CustomVoice 音色列表，拦住前端遗留的阿里云音色。
+fn supported_tts_voices_for_mode(config: &crate::config::AppConfig) -> Vec<String> {
+    match config.voice_mode.as_str() {
+        "aliyun" => Vec::new(),
+        _ => config.vllm_tts_supported_voices.clone(),
+    }
+}
+
 fn emit_to_socket<T: serde::Serialize>(
     io: &socketioxide::SocketIo,
     socket_id: &str,
@@ -240,6 +251,7 @@ impl SessionManager {
                     asr_sample_rate: config.asr_sample_rate,
                     tts_sample_rate: config.tts_sample_rate,
                     default_tts_voice: default_tts_voice_for_mode(config).to_string(),
+                    supported_tts_voices: supported_tts_voices_for_mode(config),
                     stable_duration_ms: config.asr_stable_duration_ms,
                     silence_timeout_ms: config.asr_silence_timeout_ms,
                     endpoint_silence_ms: config.asr_endpoint_silence_ms,
@@ -955,6 +967,7 @@ mod tests {
                     asr_sample_rate: 16000,
                     tts_sample_rate: 24000,
                     default_tts_voice: "vivian".to_string(),
+                    supported_tts_voices: Vec::new(),
                     stable_duration_ms: 1200,
                     silence_timeout_ms: 8000,
                     endpoint_silence_ms: 0,
@@ -1007,6 +1020,37 @@ aliyun:
         )
         .expect("parse config");
         assert_eq!(default_tts_voice_for_mode(&config), "vllm-default");
+    }
+
+    #[test]
+    fn supported_tts_voices_follow_active_provider_mode() {
+        let aliyun = AppConfig::from_yaml_str(
+            r#"
+server:
+  voice_mode: aliyun
+vllm:
+  tts_supported_voices: [vivian, ryan]
+"#,
+        )
+        .expect("parse config");
+        assert!(
+            supported_tts_voices_for_mode(&aliyun).is_empty(),
+            "aliyun mode must not apply the vllm whitelist"
+        );
+
+        let vllm = AppConfig::from_yaml_str(
+            r#"
+server:
+  voice_mode: vllm
+vllm:
+  tts_supported_voices: [vivian, ryan]
+"#,
+        )
+        .expect("parse config");
+        assert_eq!(
+            supported_tts_voices_for_mode(&vllm),
+            vec!["vivian".to_string(), "ryan".to_string()]
+        );
     }
 
     async fn enter_create_critical_section(
