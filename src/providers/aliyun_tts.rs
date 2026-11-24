@@ -52,6 +52,8 @@ struct Inner {
     is_sending: bool,
     /// 客户端事件序号，用于生成唯一 `event_id`。
     event_seq: u64,
+    /// commit 发送失败后的连续重试次数，提交成功后清零。
+    flush_retry_count: u32,
     current_voice: String,
     current_instructions: String,
     sample_rate: u32,
@@ -95,6 +97,10 @@ const MAX_SENTENCE_RETRIES: u32 = 1;
 /// 等待 `session.updated` 的上限。超时后强制视为就绪并 flush，
 /// 最坏情况退化到「不等确认」的旧行为，不会永久卡住。
 const SESSION_READY_FALLBACK: Duration = Duration::from_millis(300);
+/// commit 发送失败的链式重试上限（含首次失败）。
+const MAX_FLUSH_RETRIES: u32 = 3;
+/// 重试前的等待时间，给对端关闭或网络恢复留出窗口。
+const FLUSH_RETRY_DELAY: Duration = Duration::from_millis(150);
 
 impl AliyunTtsProvider {
     pub fn new(config: &AppConfig) -> Self {
@@ -108,6 +114,7 @@ impl AliyunTtsProvider {
                 session_ready: false,
                 is_sending: false,
                 event_seq: 0,
+                flush_retry_count: 0,
                 current_voice: config.aliyun_tts_voice.clone(),
                 current_instructions: String::new(),
                 sample_rate: 24000,
@@ -151,6 +158,52 @@ impl AliyunTtsProvider {
     /// 抽成不依赖 `ws` 的纯函数，便于用布尔组合单测。
     fn can_commit_sentence(guard: &Inner) -> bool {
         guard.is_ready && guard.session_ready && !guard.is_sending
+    }
+
+    /// 发送失败后恢复队列：句子回到队首，连接状态全部复位。
+    /// 不这么做，`is_sending` 会永久为 true，后续 flush 全被挡住。
+    fn restore_sentence_after_send_failure(guard: &mut Inner, sentence: PendingSentence) {
+        guard.sentence_queue.insert(0, sentence);
+        guard.is_sending = false;
+        guard.ws = None;
+        guard.is_ready = false;
+        guard.session_ready = false;
+        guard.current_batch.clear();
+        Self::clear_active_sentence(guard);
+    }
+
+    /// 把队首句子提升为当前活跃句子。
+    fn begin_commit(guard: &mut Inner, sentence: &PendingSentence) {
+        guard.current_batch = vec![sentence.sentence_id];
+        guard.active_sentence_id = Some(sentence.sentence_id);
+        guard.active_sentence_text = Some(sentence.text.clone());
+        guard.active_sentence_is_last_fragment = sentence.is_last_fragment;
+        guard.active_sentence_done_emitted = false;
+        guard.active_sentence_retries = sentence.retries;
+        guard.is_sending = true;
+        guard.is_first_batch = false;
+    }
+
+    /// 记录一次 commit 发送失败。返回仍可重试的轮次，超过上限返回 `None`。
+    fn note_commit_send_failure(guard: &mut Inner) -> Option<u32> {
+        guard.flush_retry_count = guard.flush_retry_count.saturating_add(1);
+        let retries = guard.flush_retry_count;
+        (retries < MAX_FLUSH_RETRIES).then_some(retries)
+    }
+
+    /// 为刚提交的句子挂上无响应超时看门狗。
+    fn arm_response_watchdog(inner: &Arc<Mutex<Inner>>, guard: &mut Inner, sentence_id: u32) {
+        let timeout = guard.response_activity_timeout;
+        Self::cancel_response_watchdog(guard);
+        guard.response_watchdog = Some(Self::schedule_response_watchdog(
+            inner.clone(),
+            guard.current_request_id,
+            sentence_id,
+            timeout,
+            guard.base_url.clone(),
+            guard.api_key.clone(),
+            guard.model.clone(),
+        ));
     }
 
     async fn do_connect(&self, inner: &mut Inner) -> ProviderResult<()> {
@@ -344,25 +397,17 @@ impl AliyunTtsProvider {
             }
             return Ok(());
         }
-        if guard.ws.is_none() || !Self::can_commit_sentence(&guard) {
-            return Ok(());
-        }
-
-        if guard.sentence_queue.is_empty() {
+        if guard.ws.is_none()
+            || !Self::can_commit_sentence(&guard)
+            || guard.sentence_queue.is_empty()
+        {
             return Ok(());
         }
 
         // Aliyun commit mode does not expose reliable per-sentence boundaries for
         // multi-sentence batches. Send one sentence at a time to keep sentenceId exact.
         let sentence = guard.sentence_queue.remove(0);
-        guard.current_batch = vec![sentence.sentence_id];
-        guard.active_sentence_id = Some(sentence.sentence_id);
-        guard.active_sentence_text = Some(sentence.text.clone());
-        guard.active_sentence_is_last_fragment = sentence.is_last_fragment;
-        guard.active_sentence_done_emitted = false;
-        guard.active_sentence_retries = sentence.retries;
-        guard.is_sending = true;
-        guard.is_first_batch = false;
+        Self::begin_commit(&mut guard, &sentence);
 
         let append_event_id = Self::next_event_id(&mut guard);
         let commit_event_id = Self::next_event_id(&mut guard);
@@ -389,23 +434,26 @@ impl AliyunTtsProvider {
         };
 
         if let Err(e) = send_result {
-            // 句子必须回到队首，并丢弃这条连接；
-            // 否则 is_sending 会永久为 true，后续 flush 全部被挡住。
-            guard.sentence_queue.insert(
-                0,
-                PendingSentence {
-                    sentence_id: sentence.sentence_id,
-                    text: sentence.text.clone(),
-                    is_last_fragment: sentence.is_last_fragment,
-                    retries: sentence.retries,
-                },
-            );
-            guard.is_sending = false;
-            guard.ws = None;
-            guard.is_ready = false;
-            guard.session_ready = false;
-            guard.current_batch.clear();
-            Self::clear_active_sentence(&mut guard);
+            Self::restore_sentence_after_send_failure(&mut guard, sentence);
+            let retry_round = Self::note_commit_send_failure(&mut guard);
+            let conn_id = guard.current_request_id;
+            drop(guard);
+
+            // 没人再调 flush 的话，回滚后的句子会一直悬在队列里，
+            // 直到下一次 synthesize 才随新句一起发出。这里主动安排重试。
+            match retry_round {
+                Some(retries) => {
+                    tracing::warn!(
+                        retries,
+                        "Aliyun TTS commit send failed, retrying after reconnect: {e}"
+                    );
+                    Self::schedule_flush_retry(inner.clone(), conn_id);
+                }
+                None => tracing::error!(
+                    retries = MAX_FLUSH_RETRIES,
+                    "Aliyun TTS commit send failed, giving up after max retries: {e}"
+                ),
+            }
             return Err(ProviderError::send(e));
         }
 
@@ -414,17 +462,8 @@ impl AliyunTtsProvider {
             sentence.sentence_id,
             sentence.text
         );
-        let timeout = guard.response_activity_timeout;
-        Self::cancel_response_watchdog(&mut guard);
-        guard.response_watchdog = Some(Self::schedule_response_watchdog(
-            inner.clone(),
-            guard.current_request_id,
-            sentence.sentence_id,
-            timeout,
-            guard.base_url.clone(),
-            guard.api_key.clone(),
-            guard.model.clone(),
-        ));
+        guard.flush_retry_count = 0;
+        Self::arm_response_watchdog(inner, &mut guard, sentence.sentence_id);
 
         Ok(())
     }
@@ -693,6 +732,44 @@ impl AliyunTtsProvider {
             guard.session_ready = true;
             drop(guard);
             let _ = Self::flush_batch(&inner).await;
+        });
+    }
+
+    /// commit 发送失败后安排一次重连重试。重试由 `flush_batch` 的失败分支串联，
+    /// 上限由 `MAX_FLUSH_RETRIES` 控制。
+    fn schedule_flush_retry(inner: Arc<Mutex<Inner>>, conn_id: u32) {
+        spawn_logged("aliyun_tts_flush_retry", async move {
+            tokio::time::sleep(FLUSH_RETRY_DELAY).await;
+
+            let (needs_reconnect, base_url, api_key, model) = {
+                let guard = inner.lock().await;
+                if guard.current_request_id != conn_id || guard.sentence_queue.is_empty() {
+                    return;
+                }
+                (
+                    guard.ws.is_none() || !guard.is_ready || !guard.session_ready,
+                    guard.base_url.clone(),
+                    guard.api_key.clone(),
+                    guard.model.clone(),
+                )
+            };
+
+            if needs_reconnect {
+                let mut guard = inner.lock().await;
+                if guard.current_request_id != conn_id {
+                    return;
+                }
+                if let Err(e) =
+                    Self::ensure_connected(&mut guard, &base_url, &api_key, &model, &inner).await
+                {
+                    tracing::warn!("Aliyun TTS flush retry reconnect failed: {e}");
+                    return;
+                }
+            }
+
+            if let Err(e) = Self::flush_batch(&inner).await {
+                tracing::warn!("Aliyun TTS flush retry failed: {e}");
+            }
         });
     }
 
@@ -1180,6 +1257,7 @@ mod tests {
             session_ready: true,
             is_sending: true,
             event_seq: 0,
+            flush_retry_count: 0,
             current_voice: "Cherry".to_string(),
             current_instructions: String::new(),
             sample_rate: 24000,
@@ -1241,6 +1319,34 @@ mod tests {
         inner.is_sending = false;
         inner.is_ready = false;
         assert!(!AliyunTtsProvider::can_commit_sentence(&inner));
+    }
+
+    #[test]
+    fn send_failure_restores_sentence_and_resets_link_state() {
+        let mut inner = test_inner();
+        inner.sentence_queue.clear();
+        inner.is_ready = true;
+        inner.session_ready = true;
+        inner.is_sending = true;
+
+        let sentence = PendingSentence {
+            sentence_id: 99,
+            text: "retry me".to_string(),
+            is_last_fragment: true,
+            retries: 1,
+        };
+
+        AliyunTtsProvider::restore_sentence_after_send_failure(&mut inner, sentence);
+
+        assert_eq!(inner.sentence_queue.len(), 1);
+        assert_eq!(inner.sentence_queue[0].sentence_id, 99);
+        assert_eq!(inner.sentence_queue[0].text, "retry me");
+        assert_eq!(inner.sentence_queue[0].retries, 1);
+        assert!(!inner.is_sending);
+        assert!(!inner.is_ready);
+        assert!(!inner.session_ready);
+        assert!(inner.ws.is_none());
+        assert!(inner.active_sentence_id.is_none());
     }
 
     #[test]
