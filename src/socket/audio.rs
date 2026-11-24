@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use socketioxide::extract::{Data, SocketRef};
 
-use crate::session::{SessionManager, StartSessionOptions};
+use crate::session::{SessionManager, StartSessionOptions, VoiceSession};
+use tokio::sync::Mutex;
 
 use super::*;
 
@@ -100,37 +101,78 @@ pub async fn handle_connection(socket: SocketRef, session_mgr: Arc<SessionManage
                 let sm = sm.clone();
                 async move {
                     let sid_str = data["sessionId"].as_str().unwrap_or("");
-                    match sm.get_session(sid_str) {
-                        Some(session) => {
-                            let asr = {
-                                let mut s = session.lock().await;
-                                s.start_asr();
-                                s.asr_provider()
-                            };
 
-                            if let Err(e) = asr.start_session(sid_str).await {
-                                tracing::error!("[{sid_str}] ASR start_session error: {e}");
-                                emit_provider_error(&socket, &e);
-                                return;
+                    // 会话可能已被空闲回收（idle timeout）。这里用上次 session.start 的参数
+                    // 原地重建，让前端「点麦即恢复」，而不是看着正常、底下根本没连接。
+                    let session = match sm.get_session(sid_str) {
+                        Some(session) => Some(session),
+                        None => {
+                            tracing::warn!(
+                                "[{sid_str}] asr-start for unknown session; attempting to revive from cached start params"
+                            );
+                            match sm.revive_session(sid_str, &socket.id.to_string()).await {
+                                Ok(session) => session,
+                                Err(e) => {
+                                    tracing::error!("[{sid_str}] Session revive failed: {e}");
+                                    emit_error(&socket, "SESSION_START_ERROR", &e.to_string());
+                                    return;
+                                }
                             }
-
-                            {
-                                let mut s = session.lock().await;
-                                s.set_asr_session_started();
-                            }
-
-                            socket
-                                .emit(
-                                    "asr-ready",
-                                    &serde_json::json!({
-                                        "sessionId": sid_str, "mode": "batch"
-                                    }),
-                                )
-                                .ok();
-                            tracing::debug!("[{sid_str}] ASR streaming session started");
                         }
-                        None => emit_error(&socket, "SESSION_NOT_FOUND", "Session not found"),
+                    };
+
+                    let Some(session) = session else {
+                        // 没有可用快照（例如服务重启过）：只能请前端重发 session.start。
+                        tracing::warn!(
+                            "[{sid_str}] asr-start for unknown session and no cached start params"
+                        );
+                        emit_error(&socket, "SESSION_NOT_FOUND", "Session not found");
+                        return;
+                    };
+
+                    let asr = {
+                        let mut s = session.lock().await;
+                        s.start_asr();
+                        s.asr_provider()
+                    };
+
+                    if let Err(e) = asr.start_session(sid_str).await {
+                        tracing::error!("[{sid_str}] ASR start_session error: {e}");
+                        emit_provider_error(&socket, &e);
+                        return;
                     }
+
+                    {
+                        let mut s = session.lock().await;
+                        s.set_asr_session_started();
+                    }
+
+                    // 重建窗口（两次 provider WS 握手，约 0.5s）内暂存的音频，
+                    // 在 ASR 会话就绪后按原顺序补发，避免开头丢字。
+                    let pending = sm.take_pending_audio(sid_str);
+                    if !pending.is_empty() {
+                        tracing::info!(
+                            "[{sid_str}] Flushing {} bytes buffered while the session was being revived",
+                            pending.len()
+                        );
+                        {
+                            let mut s = session.lock().await;
+                            s.append_audio(&pending);
+                        }
+                        if let Err(e) = asr.send_audio(pending.into()).await {
+                            tracing::error!("[{sid_str}] ASR send_audio (buffered) error: {e}");
+                        }
+                    }
+
+                    socket
+                        .emit(
+                            "asr-ready",
+                            &serde_json::json!({
+                                "sessionId": sid_str, "mode": "batch"
+                            }),
+                        )
+                        .ok();
+                    tracing::debug!("[{sid_str}] ASR streaming session started");
                 }
             },
         );
@@ -166,6 +208,20 @@ pub async fn handle_connection(socket: SocketRef, session_mgr: Arc<SessionManage
                                 tracing::error!("[{sid_str}] ASR send_audio error: {e}");
                             }
                         }
+                    } else {
+                        // 这里过去完全静默：音频被丢掉且无日志/事件，前端表现就是
+                        // 「说话没反应」。若会话正在被复活，先暂存，等 asr-ready 前补发；
+                        // 否则确实只能丢弃。高频路径，限流记一条 warn 供定位。
+                        let buffered = sm.buffer_pending_audio(&sid_str, &audio);
+                        warn_missing_session(
+                            &sid_str,
+                            "asr-audio",
+                            if buffered {
+                                "buffered until the session revival completes"
+                            } else {
+                                "dropped"
+                            },
+                        );
                     }
                 }
             },
@@ -242,7 +298,10 @@ pub async fn handle_connection(socket: SocketRef, session_mgr: Arc<SessionManage
                     )
                     .ok();
             }
-            None => emit_error(socket, "SESSION_NOT_FOUND", "Session not found"),
+            None => {
+                tracing::warn!("[{sid_str}] asr-end for unknown session (expired or destroyed)");
+                emit_error(socket, "SESSION_NOT_FOUND", "Session not found");
+            }
         }
     }
 
@@ -261,29 +320,26 @@ pub async fn handle_connection(socket: SocketRef, session_mgr: Arc<SessionManage
                             return;
                         }
                     };
-                    match sm.get_session(&payload.session_id) {
-                        Some(session) => {
-                            let mut s = session.lock().await;
-                            // Session.synthesize 内部调用 tts_provider.start_sentence
-                            // TTS provider 的 on_audio_chunk 回调会自动 emit audio_chunk
-                            // on_sentence_done 回调会自动 emit audio_done
-                            if let Err(e) = s.synthesize(&payload.text, payload.sentence_id).await {
-                                tracing::error!(
-                                    "[{}] TTS synthesize error: {e}",
-                                    payload.session_id
-                                );
-                                emit_provider_error(&socket, &e);
-                                return;
-                            }
-                            tracing::debug!(
-                                "[{}] Synthesize sentence {}: \"{}\"",
-                                payload.session_id,
-                                payload.sentence_id,
-                                &payload.text[..payload.text.len().min(30)]
-                            );
-                        }
-                        None => emit_error(&socket, "SESSION_NOT_FOUND", "Session not found"),
+                    let Some(session) =
+                        resolve_session(&socket, &sm, &payload.session_id, "synthesize").await
+                    else {
+                        return;
+                    };
+                    let mut s = session.lock().await;
+                    // Session.synthesize 内部调用 tts_provider.start_sentence
+                    // TTS provider 的 on_audio_chunk 回调会自动 emit audio_chunk
+                    // on_sentence_done 回调会自动 emit audio_done
+                    if let Err(e) = s.synthesize(&payload.text, payload.sentence_id).await {
+                        tracing::error!("[{}] TTS synthesize error: {e}", payload.session_id);
+                        emit_provider_error(&socket, &e);
+                        return;
                     }
+                    tracing::debug!(
+                        "[{}] Synthesize sentence {}: \"{}\"",
+                        payload.session_id,
+                        payload.sentence_id,
+                        &payload.text[..payload.text.len().min(30)]
+                    );
                 }
             },
         );
@@ -316,7 +372,20 @@ pub async fn handle_connection(socket: SocketRef, session_mgr: Arc<SessionManage
                             .ok();
                         tracing::debug!("[{sid_str}] Synthesis stopped");
                     } else {
-                        emit_error(&socket, "SESSION_NOT_FOUND", "Session not found");
+                        // 会话已不在：播放本来就已停止，幂等返回 audio_stopped，
+                        // 避免前端因为一个错误事件卡在“正在播放”状态。
+                        tracing::warn!(
+                            "[{sid_str}] stop-synthesis for unknown session; nothing to stop"
+                        );
+                        socket
+                            .emit(
+                                "audio_stopped",
+                                &serde_json::json!({
+                                    "sessionId": sid_str,
+                                    "remainingSentences": 0,
+                                }),
+                            )
+                            .ok();
                     }
                 }
             },
@@ -338,19 +407,16 @@ pub async fn handle_connection(socket: SocketRef, session_mgr: Arc<SessionManage
                             return;
                         }
                     };
-                    match sm.get_session(&payload.session_id) {
-                        Some(session) => {
-                            let mut s = session.lock().await;
-                            // feed_text_chunk 内部会自动按句子边界切分并触发 TTS
-                            if let Err(e) = s.feed_text_chunk(&payload.text).await {
-                                tracing::error!(
-                                    "[{}] TTS text chunk error: {e}",
-                                    payload.session_id
-                                );
-                                emit_provider_error(&socket, &e);
-                            }
-                        }
-                        None => emit_error(&socket, "SESSION_NOT_FOUND", "Session not found"),
+                    let Some(session) =
+                        resolve_session(&socket, &sm, &payload.session_id, "tts-text-chunk").await
+                    else {
+                        return;
+                    };
+                    let mut s = session.lock().await;
+                    // feed_text_chunk 内部会自动按句子边界切分并触发 TTS
+                    if let Err(e) = s.feed_text_chunk(&payload.text).await {
+                        tracing::error!("[{}] TTS text chunk error: {e}", payload.session_id);
+                        emit_provider_error(&socket, &e);
                     }
                 }
             },
@@ -366,15 +432,15 @@ pub async fn handle_connection(socket: SocketRef, session_mgr: Arc<SessionManage
                 let sm = sm.clone();
                 async move {
                     let sid_str = data["sessionId"].as_str().unwrap_or("");
-                    match sm.get_session(sid_str) {
-                        Some(session) => {
-                            let mut s = session.lock().await;
-                            if let Err(e) = s.flush_text().await {
-                                tracing::error!("[{sid_str}] TTS text flush error: {e}");
-                                emit_provider_error(&socket, &e);
-                            }
-                        }
-                        None => emit_error(&socket, "SESSION_NOT_FOUND", "Session not found"),
+                    let Some(session) =
+                        resolve_session(&socket, &sm, sid_str, "tts-text-end").await
+                    else {
+                        return;
+                    };
+                    let mut s = session.lock().await;
+                    if let Err(e) = s.flush_text().await {
+                        tracing::error!("[{sid_str}] TTS text flush error: {e}");
+                        emit_provider_error(&socket, &e);
                     }
                 }
             },
@@ -396,34 +462,31 @@ pub async fn handle_connection(socket: SocketRef, session_mgr: Arc<SessionManage
                             return;
                         }
                     };
-                    match sm.get_session(&payload.session_id) {
-                        Some(session) => {
-                            socket
-                                .emit(
-                                    "audio_stopped",
-                                    &serde_json::json!({
-                                        "sessionId": payload.session_id,
-                                        "remainingSentences": 0,
-                                    }),
-                                )
-                                .ok();
-                            let mut s = session.lock().await;
-                            if let Err(e) = s.speak_full_text(&payload.text).await {
-                                tracing::error!(
-                                    "[{}] TTS speak text error: {e}",
-                                    payload.session_id
-                                );
-                                emit_provider_error(&socket, &e);
-                                return;
-                            }
-                            tracing::info!(
-                                "[{}] SpeakText: len={}",
-                                payload.session_id,
-                                payload.text.len()
-                            );
-                        }
-                        None => emit_error(&socket, "SESSION_NOT_FOUND", "Session not found"),
+                    let Some(session) =
+                        resolve_session(&socket, &sm, &payload.session_id, "tts-speak-text").await
+                    else {
+                        return;
+                    };
+                    socket
+                        .emit(
+                            "audio_stopped",
+                            &serde_json::json!({
+                                "sessionId": payload.session_id,
+                                "remainingSentences": 0,
+                            }),
+                        )
+                        .ok();
+                    let mut s = session.lock().await;
+                    if let Err(e) = s.speak_full_text(&payload.text).await {
+                        tracing::error!("[{}] TTS speak text error: {e}", payload.session_id);
+                        emit_provider_error(&socket, &e);
+                        return;
                     }
+                    tracing::info!(
+                        "[{}] SpeakText: len={}",
+                        payload.session_id,
+                        payload.text.len()
+                    );
                 }
             },
         );
@@ -440,8 +503,12 @@ pub async fn handle_connection(socket: SocketRef, session_mgr: Arc<SessionManage
                     let sid_str = data["sessionId"].as_str().unwrap_or("");
                     match sm.get_session(sid_str) {
                         Some(session) => {
-                            let mut s = session.lock().await;
-                            s.enable_full_duplex();
+                            {
+                                let mut s = session.lock().await;
+                                s.enable_full_duplex();
+                            }
+                            // 快照同步：复活后仍能恢复全双工（话轮/打断）行为。
+                            sm.remember_full_duplex(sid_str);
                             socket
                                 .emit(
                                     "full-duplex.enabled",
@@ -564,6 +631,72 @@ pub(crate) fn decode_audio_value(value: &serde_json::Value) -> Option<bytes::Byt
     None
 }
 
+/// `asr-audio` 每秒约 50 帧；会话不存在时不能每帧打日志。
+/// 进程级限流到 1 次/秒：足以暴露问题，又不会刷屏。
+const MISSING_SESSION_WARN_INTERVAL_MS: u64 = 1_000;
+
+fn should_warn_missing_session(last_warn_ms: u64, now_ms: u64) -> bool {
+    now_ms.saturating_sub(last_warn_ms) >= MISSING_SESSION_WARN_INTERVAL_MS
+}
+
+fn warn_missing_session(session_id: &str, event: &str, detail: &str) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static LAST_WARN_MS: AtomicU64 = AtomicU64::new(0);
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0);
+    let last_ms = LAST_WARN_MS.load(Ordering::Relaxed);
+    if !should_warn_missing_session(last_ms, now_ms) {
+        return;
+    }
+    if LAST_WARN_MS
+        .compare_exchange(last_ms, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        tracing::warn!(
+            "[{session_id}] {event} for unknown session (expired or destroyed); {detail}"
+        );
+    }
+}
+
+/// 会话可能已被空闲回收（idle timeout）。凡是「按 sessionId 发起动作」的事件，
+/// 都先用启动快照原地重建，让前端点播放/点麦都能自愈，而不是收到一个它未必
+/// 处理的 SESSION_NOT_FOUND。
+async fn resolve_session(
+    socket: &SocketRef,
+    sm: &SessionManager,
+    session_id: &str,
+    event: &str,
+) -> Option<Arc<Mutex<VoiceSession>>> {
+    if let Some(session) = sm.get_session(session_id) {
+        return Some(session);
+    }
+
+    tracing::warn!(
+        "[{session_id}] {event} for unknown session; attempting to revive from cached start params"
+    );
+    match sm.revive_session(session_id, &socket.id.to_string()).await {
+        Ok(Some(session)) => {
+            tracing::info!("[{session_id}] Session revived for {event}");
+            Some(session)
+        }
+        Ok(None) => {
+            // 没有可用快照（例如服务重启过）：只能请前端重发 session.start。
+            tracing::warn!("[{session_id}] {event} for unknown session and no cached start params");
+            emit_error(socket, "SESSION_NOT_FOUND", "Session not found");
+            None
+        }
+        Err(e) => {
+            tracing::error!("[{session_id}] Session revive failed for {event}: {e}");
+            emit_error(socket, "SESSION_START_ERROR", &e.to_string());
+            None
+        }
+    }
+}
+
 fn emit_error(socket: &SocketRef, code: &str, message: &str) {
     socket
         .emit("error", &crate::error::SocketError::new(code, message))
@@ -597,5 +730,14 @@ mod tests {
     #[test]
     fn rejects_invalid_audio_value() {
         assert!(decode_audio_value(&serde_json::json!({ "audio": true })).is_none());
+    }
+
+    #[test]
+    fn missing_session_warn_is_rate_limited() {
+        assert!(super::should_warn_missing_session(0, 1_000));
+        assert!(!super::should_warn_missing_session(10_000, 10_500));
+        assert!(super::should_warn_missing_session(10_000, 11_000));
+        // 时钟回拨（now < last）不应 panic，也不应重复打日志。
+        assert!(!super::should_warn_missing_session(10_000, 9_000));
     }
 }

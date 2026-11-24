@@ -20,6 +20,34 @@ use socketioxide::socket::Sid;
 
 const SESSION_CREATE_LOCK_SHARDS: usize = 64;
 
+/// 复活快照保留时长：空闲回收后用户隔一阵子再点麦仍能恢复，同时避免无上限堆积。
+const REVIVAL_TTL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// 重建期间暂存音频的上限：64KB ≈ 2 秒 @16k 单声道 16bit，超出丢弃最早的字节。
+const PENDING_AUDIO_MAX_BYTES: usize = 64 * 1024;
+
+/// 会话被空闲回收后，前端再点麦要能原地重建。这里保留销毁前的启动参数，
+/// 以及是否开过全双工（避免复活后丢掉话轮/打断行为）。
+#[derive(Clone)]
+struct RevivalSnapshot {
+    options: StartSessionOptions,
+    full_duplex: bool,
+    saved_at: std::time::Instant,
+}
+
+fn revival_is_fresh(saved_at: std::time::Instant, now: std::time::Instant) -> bool {
+    now.saturating_duration_since(saved_at) < REVIVAL_TTL
+}
+
+/// 追加音频并保证不超过 `max` 字节：超出时丢弃最早的字节，保留最新的一截。
+fn append_bounded(buffer: &mut Vec<u8>, audio: &[u8], max: usize) {
+    buffer.extend_from_slice(audio);
+    if buffer.len() > max {
+        let overflow = buffer.len() - max;
+        buffer.drain(..overflow);
+    }
+}
+
 struct SessionCreateGuards {
     _first: OwnedMutexGuard<()>,
     _second: Option<OwnedMutexGuard<()>>,
@@ -139,6 +167,10 @@ fn shard_index<T: Hash>(value: &T) -> usize {
 pub struct SessionManager {
     sessions: DashMap<String, Arc<Mutex<VoiceSession>>>,
     socket_sessions: DashMap<String, String>,
+    /// 按 sessionId 保留的启动参数，用于空闲回收后的原地恢复。
+    revival: DashMap<String, RevivalSnapshot>,
+    /// 重建窗口（两次 provider WS 握手，约 0.5s）内到达的音频，就绪后补发。
+    pending_audio: DashMap<String, Vec<u8>>,
     create_locks: Vec<Arc<Mutex<()>>>,
     max_concurrent: usize,
     idle_timeout_ms: u64,
@@ -156,6 +188,8 @@ impl SessionManager {
         Self {
             sessions: DashMap::new(),
             socket_sessions: DashMap::new(),
+            revival: DashMap::new(),
+            pending_audio: DashMap::new(),
             create_locks: (0..SESSION_CREATE_LOCK_SHARDS)
                 .map(|_| Arc::new(Mutex::new(())))
                 .collect(),
@@ -190,6 +224,9 @@ impl SessionManager {
         // 创建 per-session ASR + TTS provider
         let asr: Arc<dyn crate::providers::AsrProvider> = Arc::from(self.factory.create_asr());
         let tts: Arc<dyn crate::providers::TtsProvider> = Arc::from(self.factory.create_tts());
+
+        // 记录启动参数：会话日后被空闲回收时，前端再点麦可以用它原地重建。
+        self.remember_for_revival(session_id, &options, false);
 
         // 创建 VoiceSession（包含 ASR + TTS）
         let config = self.factory.config();
@@ -620,7 +657,91 @@ impl SessionManager {
         self.sessions.contains_key(session_id)
     }
 
+    /// 记录会话启动参数，供空闲回收后复活使用（顺手清理过期快照）。
+    fn remember_for_revival(
+        &self,
+        session_id: &str,
+        options: &StartSessionOptions,
+        full_duplex: bool,
+    ) {
+        let now = std::time::Instant::now();
+        self.revival
+            .retain(|_, snapshot| revival_is_fresh(snapshot.saved_at, now));
+        self.revival.insert(
+            session_id.to_string(),
+            RevivalSnapshot {
+                options: options.clone(),
+                full_duplex,
+                saved_at: now,
+            },
+        );
+    }
+
+    /// 前端开启全双工时同步快照，复活后保持同样的话轮/打断行为。
+    pub fn remember_full_duplex(&self, session_id: &str) {
+        if let Some(mut snapshot) = self.revival.get_mut(session_id) {
+            snapshot.full_duplex = true;
+        }
+    }
+
+    /// 会话已不存在（例如被空闲回收）时，用上次启动参数原地重建，
+    /// 让前端「点麦即恢复」，不必关掉麦克风再打开。
+    /// 返回 `Ok(None)` 表示没有可用快照（例如服务重启过），只能由前端重发 session.start。
+    pub async fn revive_session(
+        &self,
+        session_id: &str,
+        socket_id: &str,
+    ) -> Result<Option<Arc<Mutex<VoiceSession>>>, crate::error::AppError> {
+        if let Some(session) = self.get_session(session_id) {
+            return Ok(Some(session));
+        }
+        let Some(snapshot) = self
+            .revival
+            .get(session_id)
+            .map(|entry| entry.value().clone())
+        else {
+            return Ok(None);
+        };
+
+        tracing::info!(
+            "[{session_id}] Session was reclaimed (idle timeout); re-creating from cached start params"
+        );
+        let session = self
+            .create_session(session_id, socket_id, snapshot.options)
+            .await?;
+        if snapshot.full_duplex {
+            session.lock().await.enable_full_duplex();
+            // create_session 会以 full_duplex=false 重写快照，这里补回，保证二次复活一致。
+            self.remember_full_duplex(session_id);
+        }
+        Ok(Some(session))
+    }
+
+    /// 重建窗口内的音频先暂存，避免「点麦后头一句话被丢掉」。
+    /// 仅对可能被复活的会话生效，返回是否暂存成功。
+    pub fn buffer_pending_audio(&self, session_id: &str, audio: &[u8]) -> bool {
+        if !self.revival.contains_key(session_id) {
+            return false;
+        }
+        let mut buffer = self
+            .pending_audio
+            .entry(session_id.to_string())
+            .or_default();
+        append_bounded(&mut buffer, audio, PENDING_AUDIO_MAX_BYTES);
+        true
+    }
+
+    /// 取走重建期间暂存的音频（ASR 会话就绪后补发）。
+    pub fn take_pending_audio(&self, session_id: &str) -> Vec<u8> {
+        self.pending_audio
+            .remove(session_id)
+            .map(|(_, audio)| audio)
+            .unwrap_or_default()
+    }
+
     pub async fn destroy_session(&self, session_id: &str) {
+        // 重建缓冲只服务于「刚被回收→马上复活」的窗口，销毁时一并清掉。
+        self.pending_audio.remove(session_id);
         if let Some((_, session)) = self.sessions.remove(session_id) {
             let guard = session.lock().await;
             guard.destroy().await;
@@ -643,6 +764,31 @@ impl SessionManager {
         }
     }
 
+    /// 通知前端某个会话已失效（例如空闲回收），避免它继续往死会话发
+    /// asr-start/asr-audio（后端只会静默丢弃）。
+    /// 必须在 `destroy_session` 之前调用：它依赖 `socket_sessions` 映射。
+    fn emit_session_closed(&self, session_id: &str, reason: &str) {
+        let payload = serde_json::json!({ "sessionId": session_id, "reason": reason });
+        let mut delivered = 0usize;
+        for entry in self.socket_sessions.iter() {
+            if entry.value().as_str() == session_id {
+                emit_to_socket(&self.io, entry.key().as_str(), "session-closed", &payload);
+                delivered += 1;
+                tracing::info!(
+                    "[{session_id}] session-closed (reason={reason}) emitted to socket [{}]",
+                    entry.key()
+                );
+            }
+        }
+        if delivered == 0 {
+            // 没有 socket 映射（例如 socket 已断连），前端收不到通知，
+            // 只能靠后续 asr-start 的 SESSION_NOT_FOUND 兜底。
+            tracing::warn!(
+                "[{session_id}] session-closed (reason={reason}) not delivered: no socket mapped"
+            );
+        }
+    }
+
     pub fn spawn_idle_reaper(self: &Arc<Self>) {
         let sm = self.clone();
         spawn_logged("session_idle_reaper", async move {
@@ -660,6 +806,9 @@ impl SessionManager {
                         };
                         if is_idle {
                             tracing::info!("[{id}] Session idle timeout, destroying");
+                            // 先告知前端，否则它会继续以为会话还在，点麦后只会发往
+                            // 一个已销毁的会话，表现为「点了没反应」。
+                            sm.emit_session_closed(&id, "idle-timeout");
                             sm.destroy_session(&id).await;
                         }
                     }
@@ -976,5 +1125,27 @@ aliyun:
         }
 
         assert_eq!(max_active.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn append_bounded_keeps_the_latest_bytes_under_cap() {
+        let max = 4 * 1024;
+        let mut buffer = Vec::new();
+
+        append_bounded(&mut buffer, &vec![1u8; 3 * 1024], max);
+        assert_eq!(buffer.len(), 3 * 1024);
+
+        append_bounded(&mut buffer, &vec![2u8; 3 * 1024], max);
+        assert_eq!(buffer.len(), max);
+        // 溢出时丢弃最早的字节，最新的音频必须完整保留
+        assert_eq!(buffer.iter().filter(|byte| **byte == 2).count(), 3 * 1024);
+    }
+
+    #[test]
+    fn revival_snapshot_expires_after_ttl() {
+        let now = std::time::Instant::now();
+        assert!(revival_is_fresh(now, now));
+        assert!(revival_is_fresh(now - REVIVAL_TTL / 2, now));
+        assert!(!revival_is_fresh(now - REVIVAL_TTL * 2, now));
     }
 }
