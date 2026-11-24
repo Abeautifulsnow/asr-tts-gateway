@@ -43,6 +43,10 @@ pub struct AppConfig {
     // Session
     pub max_concurrent_sessions: usize,
     pub session_idle_timeout_ms: u64,
+
+    // ASR 断句参数：按 `voice_mode` 从 `vllm.*` 或 `aliyun.*` 段解析到这一组，
+    // 供 VoiceSession 统一消费。在该模式下不起作用的一律解析为「关闭」，
+    // 避免 YAML 里出现「看起来能调、实际不生效」的键。
     pub asr_stable_duration_ms: u64,
     pub asr_silence_timeout_ms: u64,
     pub asr_endpoint_silence_ms: u64,
@@ -320,6 +324,15 @@ struct VllmConfig {
     asr_timeout_seconds: u64,
     #[serde(default = "default_vllm_tts_timeout_seconds")]
     tts_timeout_seconds: u64,
+    // ── 批式 ASR 断句（vLLM 一次性返回文本，没有 interim，只能靠本地计时/能量判断）──
+    #[serde(default = "default_asr_silence_timeout_ms")]
+    asr_silence_timeout_ms: u64,
+    #[serde(default = "default_vllm_asr_endpoint_silence_ms")]
+    asr_endpoint_silence_ms: u64,
+    #[serde(default = "default_vllm_asr_max_utterance_ms")]
+    asr_max_utterance_ms: u64,
+    #[serde(default = "default_asr_energy_threshold")]
+    asr_energy_threshold: f32,
 }
 
 impl Default for VllmConfig {
@@ -334,6 +347,10 @@ impl Default for VllmConfig {
             max_concurrent: default_vllm_max_concurrent(),
             asr_timeout_seconds: default_vllm_asr_timeout_seconds(),
             tts_timeout_seconds: default_vllm_tts_timeout_seconds(),
+            asr_silence_timeout_ms: default_asr_silence_timeout_ms(),
+            asr_endpoint_silence_ms: default_vllm_asr_endpoint_silence_ms(),
+            asr_max_utterance_ms: default_vllm_asr_max_utterance_ms(),
+            asr_energy_threshold: default_asr_energy_threshold(),
         }
     }
 }
@@ -355,8 +372,15 @@ struct AliyunConfig {
     tts_url: String,
     #[serde(default = "default_aliyun_tts_response_activity_timeout_ms")]
     tts_response_activity_timeout_ms: u64,
+    /// 服务端 VAD：检测到语音后连续静音多久判定一句说完（写入 turn_detection）。
     #[serde(default = "default_aliyun_asr_silence_duration_ms")]
     asr_silence_duration_ms: u64,
+    /// 本地 interim 稳定检测：文本连续不变超过该值即触发 auto-endpoint。
+    #[serde(default = "default_asr_stable_duration_ms")]
+    asr_stable_duration_ms: u64,
+    /// 开麦后一直没说话的超时（两种模式共用同一语义）。
+    #[serde(default = "default_asr_silence_timeout_ms")]
+    asr_silence_timeout_ms: u64,
 }
 
 impl Default for AliyunConfig {
@@ -370,6 +394,8 @@ impl Default for AliyunConfig {
             tts_url: default_aliyun_url(),
             tts_response_activity_timeout_ms: default_aliyun_tts_response_activity_timeout_ms(),
             asr_silence_duration_ms: default_aliyun_asr_silence_duration_ms(),
+            asr_stable_duration_ms: default_asr_stable_duration_ms(),
+            asr_silence_timeout_ms: default_asr_silence_timeout_ms(),
         }
     }
 }
@@ -381,16 +407,6 @@ struct SessionConfig {
     max_concurrent_sessions: usize,
     #[serde(default = "default_session_idle_timeout_ms")]
     idle_timeout_ms: u64,
-    #[serde(default = "default_asr_stable_duration_ms")]
-    asr_stable_duration_ms: u64,
-    #[serde(default = "default_asr_silence_timeout_ms")]
-    asr_silence_timeout_ms: u64,
-    #[serde(default = "default_asr_endpoint_silence_ms")]
-    asr_endpoint_silence_ms: u64,
-    #[serde(default = "default_asr_max_utterance_ms")]
-    asr_max_utterance_ms: u64,
-    #[serde(default = "default_asr_energy_threshold")]
-    asr_energy_threshold: f32,
 }
 
 impl Default for SessionConfig {
@@ -398,11 +414,6 @@ impl Default for SessionConfig {
         Self {
             max_concurrent_sessions: default_max_concurrent_sessions(),
             idle_timeout_ms: default_session_idle_timeout_ms(),
-            asr_stable_duration_ms: default_asr_stable_duration_ms(),
-            asr_silence_timeout_ms: default_asr_silence_timeout_ms(),
-            asr_endpoint_silence_ms: default_asr_endpoint_silence_ms(),
-            asr_max_utterance_ms: default_asr_max_utterance_ms(),
-            asr_energy_threshold: default_asr_energy_threshold(),
         }
     }
 }
@@ -522,21 +533,23 @@ fn default_session_idle_timeout_ms() -> u64 {
     30000
 }
 
+/// 本地 interim 稳定检测阈值：只有流式 ASR（aliyun）会产生 interim。
 fn default_asr_stable_duration_ms() -> u64 {
     1200
 }
 
+/// 开麦后一直没说话的超时，vllm / aliyun 两段共用同一默认值。
 fn default_asr_silence_timeout_ms() -> u64 {
     8000
 }
 
-/// 0 = 关闭能量断句，保持「从录音开始固定计时」的历史行为。
-fn default_asr_endpoint_silence_ms() -> u64 {
+/// vLLM 批式能量断句：0 = 关闭，退回「从录音开始固定计时」的历史行为。
+fn default_vllm_asr_endpoint_silence_ms() -> u64 {
     0
 }
 
-/// 0 = 不限单轮时长。
-fn default_asr_max_utterance_ms() -> u64 {
+/// vLLM 批式单轮硬上限：0 = 不限单轮时长。
+fn default_vllm_asr_max_utterance_ms() -> u64 {
     0
 }
 
@@ -560,6 +573,37 @@ impl From<YamlConfig> for AppConfig {
             .filter
             .filter(|filter| !filter.trim().is_empty())
             .unwrap_or_else(|| format!("sime_asr_tts={}", value.logging.level));
+
+        // ASR 断句参数按模式解析：
+        // - aliyun：服务端 VAD（asr_silence_duration_ms）+ 本地 interim 稳定（asr_stable_duration_ms）。
+        //   本地能量断句与单轮上限位于 `check_silence_timeout` 且被 `has_spoken` 短路，
+        //   收到非空 interim 后必然不触发，故在该模式下固定关闭、不出现在 YAML 里。
+        // - vllm（含未知模式，与 ProviderFactory 的兜底分支一致）：批式 ASR 没有 interim，
+        //   只能靠能量断句 / 单轮上限兜底。
+        let is_aliyun = value
+            .server
+            .voice_mode
+            .trim()
+            .eq_ignore_ascii_case("aliyun");
+        let asr_stable_duration_ms = if is_aliyun {
+            value.aliyun.asr_stable_duration_ms
+        } else {
+            default_asr_stable_duration_ms()
+        };
+        let asr_silence_timeout_ms = if is_aliyun {
+            value.aliyun.asr_silence_timeout_ms
+        } else {
+            value.vllm.asr_silence_timeout_ms
+        };
+        let (asr_endpoint_silence_ms, asr_max_utterance_ms, asr_energy_threshold) = if is_aliyun {
+            (0, 0, default_asr_energy_threshold())
+        } else {
+            (
+                value.vllm.asr_endpoint_silence_ms,
+                value.vllm.asr_max_utterance_ms,
+                value.vllm.asr_energy_threshold,
+            )
+        };
 
         Self {
             port: value.server.port,
@@ -607,11 +651,11 @@ impl From<YamlConfig> for AppConfig {
 
             max_concurrent_sessions: value.session.max_concurrent_sessions,
             session_idle_timeout_ms: value.session.idle_timeout_ms,
-            asr_stable_duration_ms: value.session.asr_stable_duration_ms,
-            asr_silence_timeout_ms: value.session.asr_silence_timeout_ms,
-            asr_endpoint_silence_ms: value.session.asr_endpoint_silence_ms,
-            asr_max_utterance_ms: value.session.asr_max_utterance_ms,
-            asr_energy_threshold: value.session.asr_energy_threshold,
+            asr_stable_duration_ms,
+            asr_silence_timeout_ms,
+            asr_endpoint_silence_ms,
+            asr_max_utterance_ms,
+            asr_energy_threshold,
 
             asr_sample_rate: value.audio.asr_sample_rate,
             tts_sample_rate: value.audio.tts_sample_rate,
@@ -714,6 +758,10 @@ vllm:
   max_concurrent: 7
   asr_timeout_seconds: 42
   tts_timeout_seconds: 90
+  asr_silence_timeout_ms: 5000
+  asr_endpoint_silence_ms: 700
+  asr_max_utterance_ms: 30000
+  asr_energy_threshold: 0.02
 aliyun:
   dashscope_api_key: test-key
   asr_model: aliyun-asr
@@ -723,14 +771,11 @@ aliyun:
   tts_url: wss://tts.example.test
   tts_response_activity_timeout_ms: 12345
   asr_silence_duration_ms: 800
+  asr_stable_duration_ms: 900
+  asr_silence_timeout_ms: 6000
 session:
   max_concurrent_sessions: 3
   idle_timeout_ms: 4000
-  asr_stable_duration_ms: 900
-  asr_silence_timeout_ms: 5000
-  asr_endpoint_silence_ms: 700
-  asr_max_utterance_ms: 30000
-  asr_energy_threshold: 0.02
 audio:
   asr_sample_rate: 8000
   tts_sample_rate: 22050
@@ -757,13 +802,14 @@ audio:
         assert_eq!(config.tts_sample_rate, 22050);
         assert_eq!(config.aliyun_tts_response_activity_timeout_ms, 12_345);
         assert_eq!(config.aliyun_asr_silence_duration_ms, 800);
-        assert_eq!(config.asr_stable_duration_ms, 900);
-        assert_eq!(config.asr_silence_timeout_ms, 5000);
         assert_eq!(config.vllm_asr_timeout_seconds, 42);
         assert_eq!(config.vllm_tts_timeout_seconds, 90);
-        assert_eq!(config.asr_endpoint_silence_ms, 700);
-        assert_eq!(config.asr_max_utterance_ms, 30_000);
-        assert_eq!(config.asr_energy_threshold, 0.02);
+        // voice_mode = aliyun：只取 aliyun 段的断句参数
+        assert_eq!(config.asr_stable_duration_ms, 900);
+        assert_eq!(config.asr_silence_timeout_ms, 6_000);
+        assert_eq!(config.asr_endpoint_silence_ms, 0);
+        assert_eq!(config.asr_max_utterance_ms, 0);
+        assert_eq!(config.asr_energy_threshold, 0.01);
     }
 
     #[test]
@@ -796,9 +842,8 @@ audio:
     fn partial_asr_endpoint_sections_keep_other_defaults() {
         let config = AppConfig::from_yaml_str(
             r#"
-session:
-  asr_endpoint_silence_ms: 600
 vllm:
+  asr_endpoint_silence_ms: 600
   asr_timeout_seconds: 30
 "#,
         )
@@ -812,6 +857,86 @@ vllm:
         assert_eq!(config.asr_max_utterance_ms, 0);
         assert_eq!(config.asr_energy_threshold, 0.01);
         assert_eq!(config.vllm_asr_base_url, "http://localhost:8001");
+    }
+
+    #[test]
+    fn vllm_mode_reads_endpoint_knobs_from_vllm_section() {
+        let config = AppConfig::from_yaml_str(
+            r#"
+server:
+  voice_mode: vllm
+vllm:
+  asr_endpoint_silence_ms: 700
+  asr_max_utterance_ms: 30000
+  asr_energy_threshold: 0.02
+  asr_silence_timeout_ms: 5000
+aliyun:
+  asr_stable_duration_ms: 900
+  asr_silence_timeout_ms: 6000
+"#,
+        )
+        .expect("parse config");
+
+        assert_eq!(config.asr_endpoint_silence_ms, 700);
+        assert_eq!(config.asr_max_utterance_ms, 30_000);
+        assert_eq!(config.asr_energy_threshold, 0.02);
+        assert_eq!(config.asr_silence_timeout_ms, 5_000);
+        // aliyun 段的键在 vllm 模式下不参与解析
+        assert_eq!(config.asr_stable_duration_ms, 1200);
+    }
+
+    #[test]
+    fn unknown_voice_mode_falls_back_to_vllm_asr_knobs() {
+        let config = AppConfig::from_yaml_str(
+            r#"
+server:
+  voice_mode: unknown
+vllm:
+  asr_endpoint_silence_ms: 600
+aliyun:
+  asr_stable_duration_ms: 900
+"#,
+        )
+        .expect("parse config");
+
+        assert_eq!(config.asr_endpoint_silence_ms, 600);
+        assert_eq!(config.asr_stable_duration_ms, 1200);
+    }
+
+    #[test]
+    fn legacy_session_asr_knobs_are_rejected() {
+        // 旧键已迁移到 vllm.* / aliyun.*，必须报错而不是静默忽略。
+        let result = AppConfig::from_yaml_str(
+            r#"
+session:
+  asr_endpoint_silence_ms: 5000
+"#,
+        );
+
+        assert!(result.is_err(), "legacy session.asr_* key must be rejected");
+    }
+
+    #[test]
+    fn example_config_parses() {
+        let config = AppConfig::from_yaml_str(include_str!("../config.example.yaml"))
+            .expect("config.example.yaml must parse");
+
+        assert_eq!(config.voice_mode, "vllm");
+        assert_eq!(config.aliyun_asr_silence_duration_ms, 1200);
+        // vllm 模式取 vllm 段的断句参数
+        assert_eq!(config.asr_silence_timeout_ms, 8000);
+        assert_eq!(config.asr_endpoint_silence_ms, 0);
+    }
+
+    #[test]
+    fn local_config_yaml_parses_when_present() {
+        // config.yaml 被 git 忽略；存在时确保它跟得上 schema 变更（本地迁移护栏）。
+        // 用 manifest 目录拼绝对路径：其他测试会切换 CWD，相对路径会被带跑。
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config.yaml");
+        if !path.exists() {
+            return;
+        }
+        AppConfig::from_yaml_file(&path).expect("local config.yaml must parse");
     }
 
     #[test]

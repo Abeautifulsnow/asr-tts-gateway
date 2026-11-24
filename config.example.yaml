@@ -49,6 +49,25 @@ vllm:
   # are synthesized sequentially, so a long reply can legitimately take a while.
   tts_timeout_seconds: 120
 
+  # -- Batch ASR endpointing (vLLM mode only) --
+  # vLLM returns the whole transcript per request and emits no interim, so the
+  # turn end has to be decided locally. These keys are ignored in aliyun mode.
+  # No-speech timeout (ms): end the turn if ASR is started but nobody speaks.
+  # Emits "asr-silence-timeout" and sends no transcript.
+  asr_silence_timeout_ms: 8000
+  # Energy-based endpoint: after speech energy is detected, end the turn once
+  # the audio has stayed silent for this long, timed from the last voiced frame.
+  # 0 keeps the legacy behaviour: the turn ends `asr_silence_timeout_ms` after
+  # recording starts, regardless of what the user is doing.
+  # Recommended: 400-800 for batch providers.
+  asr_endpoint_silence_ms: 0
+  # Hard cap on a single ASR turn (ms). Protects against endless recording when
+  # the caller never stops. 0 = unlimited.
+  asr_max_utterance_ms: 0
+  # PCM RMS energy (0.0-1.0) above which a frame counts as speech. Matches the
+  # barge-in default; lower it for quiet microphones, raise it for noisy rooms.
+  asr_energy_threshold: 0.01
+
 aliyun:
   # Prefer setting DASHSCOPE_API_KEY in the process environment for deployed secrets.
   dashscope_api_key: your-api-key
@@ -60,28 +79,27 @@ aliyun:
   tts_url: wss://dashscope.aliyuncs.com/api-ws/v1/realtime
   # Fail the current sentence if no TTS response activity arrives after commit within this window.
   tts_response_activity_timeout_ms: 15000
-  # Aliyun server-side VAD silence detection threshold (ms). Higher = less likely to cut mid-sentence, but longer delay after you stop speaking.
+  # -- Aliyun ASR endpointing (aliyun mode only) --
+  # Server-side VAD sent as `turn_detection.silence_duration_ms`: after speech is
+  # detected, the cloud ends the sentence once the audio has been silent for
+  # this long. This is the primary "finished speaking" signal in aliyun mode.
+  # Higher = less likely to cut mid-sentence, but longer delay after you stop.
   asr_silence_duration_ms: 1200
+  # Local interim stability threshold (ms): if the interim transcript stops
+  # changing for this long, a local auto-endpoint fires. It runs in parallel
+  # with the server VAD above and whichever hits first ends the turn, so raise
+  # both together when you want more tolerance for mid-sentence pauses.
+  asr_stable_duration_ms: 1200
+  # No-speech timeout (ms): end the turn if ASR is started but nobody speaks.
+  # Emits "asr-silence-timeout" and sends no transcript.
+  asr_silence_timeout_ms: 8000
 
 session:
   max_concurrent_sessions: 20
   idle_timeout_ms: 60000
-  # Local interim stability detection threshold (ms). If interim text doesn't change for this long, auto-endpoint is triggered.
-  asr_stable_duration_ms: 1200
-  # No-speech timeout (ms). If user starts ASR but never speaks within this window, the session ends and frontend is notified via "asr-silence-timeout".
-  asr_silence_timeout_ms: 8000
-  # "Finished speaking" detection for batch ASR (vLLM/FunASR HTTP), which emits
-  # no interim transcripts. After speech energy is detected, end the turn once
-  # the audio has been silent for this long. 0 keeps the legacy behaviour:
-  # the turn ends `asr_silence_timeout_ms` after recording starts, regardless
-  # of what the user is doing. Recommended: 400-800 for batch providers.
-  asr_endpoint_silence_ms: 0
-  # Hard cap on a single ASR turn (ms), regardless of speech. Protects against
-  # endless recording when the caller never stops. 0 = unlimited.
-  asr_max_utterance_ms: 0
-  # PCM RMS energy (0.0-1.0) above which a frame counts as speech. Matches the
-  # barge-in default; lower it for quiet microphones, raise it for noisy rooms.
-  asr_energy_threshold: 0.01
+  # ASR endpointing keys are NOT here on purpose: they live in the provider
+  # section that actually implements the behaviour (vllm.* vs aliyun.*), so it
+  # is obvious which of them apply to the current `server.voice_mode`.
 
 audio:
   # Keep provider-compatible sample rates unless a provider contract changes.
