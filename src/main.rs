@@ -308,7 +308,15 @@ fn init_logging(config: &AppConfig) -> io::Result<()> {
 
 #[tokio::main]
 async fn main() {
-    let config = AppConfig::load().expect("Failed to load configuration");
+    let config = match AppConfig::load() {
+        Ok(config) => config,
+        Err(error) => {
+            // 此时 tracing 还没初始化，直接写 stderr。用 Display 而不是 Debug：
+            // 语义校验错误里带着「允许的音色列表」和修复方式，运维能照着改。
+            eprintln!("Failed to load configuration: {error}");
+            std::process::exit(1);
+        }
+    };
     init_logging(&config).expect("Failed to initialize logging");
     tracing::info!("Config: {config}");
     tracing::info!("Logging initialized");

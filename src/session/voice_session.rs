@@ -40,10 +40,11 @@ static RE_SPACE: LazyLock<regex::Regex> =
 
 /// 解析本次会话的 TTS 音色。
 ///
-/// - 前端未传或只传空白 → 用当前 provider 的默认音色；
+/// - 前端未传或只传空白 → 用当前 provider 的默认音色（启动时已校验它落在白名单内，
+///   见 `AppConfig::validate`，所以这里不再二次校验默认值）；
 /// - 配置了白名单且命中（大小写不敏感）→ 用白名单里的规范写法；
 /// - 配置了白名单但未命中 → 告警并回退默认音色，避免 provider 每句都 400；
-/// - 白名单为空 → 不校验，原样透传（如 aliyun 模式）。
+/// - 白名单为空 → 不校验，原样透传（仅在配置里显式写成空列表时发生；两个 provider 段默认都有值）。
 fn resolve_tts_voice(
     requested_voice: Option<&str>,
     default_tts_voice: &str,

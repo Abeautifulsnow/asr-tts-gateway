@@ -43,6 +43,8 @@ vllm:
   # The session layer validates the frontend-provided voice against this list
   # and falls back to `tts_voice` instead of forwarding an unknown name
   # (e.g. DashScope's `Cherry`) to vLLM, which would 400 on every sentence.
+  # `tts_voice` itself is checked at startup: if it is not in this list the
+  # process refuses to boot instead of failing on every sentence.
   # An empty list disables validation and passes the frontend value through.
   tts_supported_voices:
     - aiden
@@ -88,7 +90,8 @@ aliyun:
   dashscope_api_key: your-api-key
   asr_model: qwen3-asr-flash-realtime
   tts_model: qwen3-tts-instruct-flash-realtime
-  # 必须是下面 tts_supported_voices 里的一个；不在列表内会回退成它并告警。
+  # 必须是下面 tts_supported_voices 里的一个：启动时校验，写错直接起不来。
+  # 前端传入的音色不在列表内时，会回退成它并告警。
   # 注意：Cherry / Maia 都不在阿里云实时 TTS 的支持列表里（会 400 Invalid voice）。
   tts_voice: vivian
   # 音色白名单：请求传入的音色不在其中就回退 tts_voice，避免 provider 每句都 400。

@@ -10,6 +10,7 @@ use axum::{
     Json, Router,
 };
 
+use crate::config::AppConfig;
 use crate::providers::{ProviderErrorCode, ProviderFactory};
 
 #[derive(Clone)]
@@ -109,6 +110,8 @@ async fn diagnose(State(state): State<AppState>) -> impl IntoResponse {
                 "asrModel": config.aliyun_asr_model,
                 "ttsModel": config.aliyun_tts_model,
                 "ttsVoice": config.aliyun_tts_voice,
+                // 与 session 层校验用的是同一份白名单：接口若说"不限"、实际却回退，前端就会被误导。
+                "supportedVoices": config.aliyun_tts_supported_voices,
             },
             "session": {
                 "maxConcurrent": config.max_concurrent_sessions,
@@ -119,20 +122,25 @@ async fn diagnose(State(state): State<AppState>) -> impl IntoResponse {
     }))
 }
 
+/// 当前模式生效的（默认音色，白名单）。
+///
+/// 抽成纯函数是为了让「接口到底返回什么」能被单测直接盯住：这段逻辑曾经和
+/// session 层的校验各写一份，接口返回空集、实际却在回退默认音色，前端因此
+/// 误以为可以透传任意音色（如 DashScope 的 Cherry）。
+fn tts_voice_info(config: &AppConfig) -> (&str, &[String]) {
+    if config.voice_mode == "aliyun" {
+        (
+            &config.aliyun_tts_voice,
+            &config.aliyun_tts_supported_voices,
+        )
+    } else {
+        (&config.vllm_tts_voice, &config.vllm_tts_supported_voices)
+    }
+}
+
 async fn tts_info(State(state): State<AppState>) -> impl IntoResponse {
     let config = state.factory.config();
-    let is_aliyun = config.voice_mode == "aliyun";
-    let default_voice = if is_aliyun {
-        &config.aliyun_tts_voice
-    } else {
-        &config.vllm_tts_voice
-    };
-    // aliyun 的音色集合由 DashScope 决定且随模型变化，本地不维护，只能让前端透传。
-    let supported_voices: &[String] = if is_aliyun {
-        &[]
-    } else {
-        &config.vllm_tts_supported_voices
-    };
+    let (default_voice, supported_voices) = tts_voice_info(config);
 
     Json(serde_json::json!({
         "message": "TTS is available via WebSocket (/audio namespace) and HTTP (POST /v1/audio/speech).",
@@ -146,4 +154,73 @@ async fn tts_info(State(state): State<AppState>) -> impl IntoResponse {
             "Base": "Voice cloning with reference audio",
         },
     }))
+}
+
+/// 盯住「接口返回的白名单 == session 实际校验的白名单」。
+///
+/// 历史上这里对 aliyun 模式返回过空数组，前端因此以为可以透传任意音色
+/// （DashScope 的 Cherry），实际每句都会被回退成默认音色。
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(yaml: &str) -> AppConfig {
+        AppConfig::from_yaml_str(yaml).expect("parse config")
+    }
+
+    #[test]
+    fn aliyun_mode_exposes_its_own_whitelist() {
+        let config = parse(
+            r#"
+server:
+  voice_mode: aliyun
+vllm:
+  tts_voice: ryan
+  tts_supported_voices: [ryan]
+"#,
+        );
+
+        let (voice, supported) = tts_voice_info(&config);
+        assert_eq!(voice, "vivian");
+        assert_eq!(supported.len(), 9);
+        assert!(supported
+            .iter()
+            .any(|candidate| candidate.as_str() == voice));
+    }
+
+    #[test]
+    fn vllm_mode_does_not_leak_the_aliyun_whitelist() {
+        let config = parse(
+            r#"
+server:
+  voice_mode: vllm
+vllm:
+  tts_supported_voices: [vivian, ryan]
+aliyun:
+  tts_supported_voices: [serena]
+"#,
+        );
+
+        let (voice, supported) = tts_voice_info(&config);
+        assert_eq!(voice, "vivian");
+        assert_eq!(
+            supported.to_vec(),
+            vec!["vivian".to_string(), "ryan".to_string()]
+        );
+    }
+
+    #[test]
+    fn explicit_empty_whitelist_is_reported_as_empty() {
+        let config = parse(
+            r#"
+server:
+  voice_mode: aliyun
+aliyun:
+  tts_supported_voices: []
+"#,
+        );
+
+        let (_, supported) = tts_voice_info(&config);
+        assert!(supported.is_empty());
+    }
 }

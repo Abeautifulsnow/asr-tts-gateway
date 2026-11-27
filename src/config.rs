@@ -74,6 +74,11 @@ pub struct LogRetentionConfig {
     pub max_files: usize,
 }
 
+/// 配置加载错误。
+///
+/// `Read` / `Parse` 来自文件读取与 YAML 反序列化；`Invalid` 表示解析成功但语义
+/// 不成立（如默认音色不在白名单内）。后者如果拖到运行期，表现是每句 TTS 一次
+/// 400 Invalid voice，很难定位，所以在启动阶段就失败。
 #[derive(Debug)]
 pub enum ConfigError {
     Read {
@@ -83,6 +88,10 @@ pub enum ConfigError {
     Parse {
         path: PathBuf,
         source: serde_yaml::Error,
+    },
+    /// 结构能解析，但语义自相矛盾（如默认音色不在白名单内）。
+    Invalid {
+        message: String,
     },
 }
 
@@ -128,6 +137,7 @@ impl fmt::Display for ConfigError {
                     path.display()
                 )
             }
+            Self::Invalid { message } => write!(f, "invalid config: {message}"),
         }
     }
 }
@@ -137,6 +147,7 @@ impl std::error::Error for ConfigError {
         match self {
             Self::Read { source, .. } => Some(source),
             Self::Parse { source, .. } => Some(source),
+            Self::Invalid { .. } => None,
         }
     }
 }
@@ -148,6 +159,9 @@ impl AppConfig {
             None => Self::from_optional_yaml_file(DEFAULT_CONFIG_PATH)?,
         };
         config.apply_runtime_env_overrides();
+        // 环境变量覆盖完再校验，避免校验的是「半成品」配置。
+        // 失败直接向上抛：main 打印可读原因后退出，不带病启动。
+        config.validate()?;
         Ok(config)
     }
 
@@ -201,6 +215,64 @@ impl AppConfig {
                 self.vllm_api_key = value;
             }
         }
+    }
+
+    /// 语义校验：默认音色必须落在自己的白名单内。
+    ///
+    /// provider 不会替我们纠正配置里的 `tts_voice`，写错就是每句合成一次
+    /// 400 Invalid voice；启动即失败比运行期刷错误日志更容易定位。
+    /// 白名单显式写成空数组时视为「关闭校验」，允许任意音色。
+    ///
+    /// 两段都校验（而不是只校验当前 `voice_mode`）：配置文件里通常两套都留着，
+    /// 切换模式时才不会立刻踩到 400；代价只是一次字符串比较。
+    fn validate(&self) -> Result<(), ConfigError> {
+        Self::validate_voice_pair(
+            "vllm",
+            &self.vllm_tts_voice,
+            &self.vllm_tts_supported_voices,
+        )?;
+        Self::validate_voice_pair(
+            "aliyun",
+            &self.aliyun_tts_voice,
+            &self.aliyun_tts_supported_voices,
+        )
+    }
+
+    /// 单段校验。报错文案直接列出允许值，省得运维再翻代码或文档。
+    ///
+    /// 命中判断用 `eq_ignore_ascii_case`，与 `resolve_tts_voice` 的匹配口径一致，
+    /// 否则会出现「启动放行、运行期却按另一套规则判定」的错觉。
+    fn validate_voice_pair(
+        section: &str,
+        voice: &str,
+        supported_voices: &[String],
+    ) -> Result<(), ConfigError> {
+        // 空串无论白名单是否配置都是坏值：provider 会把它当音色名直接 400。
+        let voice = voice.trim();
+        if voice.is_empty() {
+            return Err(ConfigError::Invalid {
+                message: format!("{section}.tts_voice must not be empty"),
+            });
+        }
+
+        if supported_voices.is_empty() {
+            return Ok(());
+        }
+
+        if supported_voices
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(voice))
+        {
+            return Ok(());
+        }
+
+        Err(ConfigError::Invalid {
+            message: format!(
+                "{section}.tts_voice `{voice}` is not in {section}.tts_supported_voices (allowed: {}); \
+                 set it to one of them, or set the list to [] to disable validation",
+                supported_voices.join(", ")
+            ),
+        })
     }
 }
 
@@ -885,6 +957,98 @@ audio:
         assert_eq!(config.asr_energy_threshold, 0.01);
     }
 
+    /// vllm 与 aliyun 两段默认共用同一批官方音色；漂移会让同一个前端音色在切模式后
+    /// 突然被回退成默认值，所以这里把「两段相等」和「默认音色在白名单内」固定下来。
+    #[test]
+    fn both_modes_default_to_the_same_supported_voices() {
+        let config = AppConfig::from_yaml_str("").expect("parse empty config");
+
+        assert_eq!(
+            config.aliyun_tts_supported_voices,
+            config.vllm_tts_supported_voices
+        );
+        assert_eq!(config.aliyun_tts_supported_voices.len(), 9);
+        assert!(
+            config
+                .aliyun_tts_supported_voices
+                .iter()
+                .any(|voice| voice == &config.aliyun_tts_voice),
+            "default aliyun voice must be inside its own whitelist"
+        );
+        assert!(
+            config
+                .vllm_tts_supported_voices
+                .iter()
+                .any(|voice| voice == &config.vllm_tts_voice),
+            "default vllm voice must be inside its own whitelist"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_default_voice_outside_whitelist() {
+        let config = AppConfig::from_yaml_str(
+            r#"
+aliyun:
+  tts_voice: Cherry
+  tts_supported_voices: [vivian, ryan]
+"#,
+        )
+        .expect("parse config");
+
+        let err = config.validate().expect_err("Cherry must be rejected");
+        assert!(
+            err.to_string().contains("aliyun.tts_voice `Cherry`"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_accepts_case_insensitive_match_and_empty_whitelist() {
+        let canonical = AppConfig::from_yaml_str(
+            r#"
+aliyun:
+  tts_voice: VIVIAN
+  tts_supported_voices: [vivian, ryan]
+"#,
+        )
+        .expect("parse config");
+        assert!(canonical.validate().is_ok());
+
+        let disabled = AppConfig::from_yaml_str(
+            r#"
+aliyun:
+  tts_voice: Cherry
+  tts_supported_voices: []
+"#,
+        )
+        .expect("parse config");
+        assert!(disabled.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_blank_default_voice_when_whitelist_present() {
+        let config = AppConfig::from_yaml_str(
+            r#"
+vllm:
+  tts_voice: "   "
+  tts_supported_voices: [vivian]
+"#,
+        )
+        .expect("parse config");
+
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn example_config_passes_voice_validation() {
+        let config = AppConfig::from_yaml_str(include_str!("../config.example.yaml"))
+            .expect("config.example.yaml must parse");
+        assert!(
+            config.validate().is_ok(),
+            "config.example.yaml has an out-of-whitelist default voice"
+        );
+    }
+
     #[test]
     fn partial_asr_endpoint_sections_keep_other_defaults() {
         let config = AppConfig::from_yaml_str(
@@ -1018,7 +1182,10 @@ vllm:
         if !path.exists() {
             return;
         }
-        AppConfig::from_yaml_file(&path).expect("local config.yaml must parse");
+        let config = AppConfig::from_yaml_file(&path).expect("local config.yaml must parse");
+        config
+            .validate()
+            .expect("local config.yaml must pass voice validation");
     }
 
     #[test]
@@ -1062,6 +1229,36 @@ vllm:
         }
 
         assert!(matches!(result, Err(super::ConfigError::Read { .. })));
+    }
+
+    #[test]
+    fn load_rejects_out_of_whitelist_default_voice() {
+        let _guard = env_lock();
+        let previous = std::env::var_os(super::CONFIG_PATH_ENV);
+        let path = std::env::temp_dir().join(format!(
+            "sime-asr-tts-invalid-voice-{}.yaml",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &path,
+            "aliyun:\n  tts_voice: Cherry\n  tts_supported_voices: [vivian]\n",
+        )
+        .expect("write temp config");
+        std::env::set_var(super::CONFIG_PATH_ENV, &path);
+
+        let result = AppConfig::load();
+
+        if let Some(previous) = previous {
+            std::env::set_var(super::CONFIG_PATH_ENV, previous);
+        } else {
+            std::env::remove_var(super::CONFIG_PATH_ENV);
+        }
+        let _ = std::fs::remove_file(&path);
+
+        assert!(
+            matches!(result, Err(super::ConfigError::Invalid { .. })),
+            "out-of-whitelist default voice must fail config loading"
+        );
     }
 
     #[test]
@@ -1161,7 +1358,8 @@ vllm:
         assert_eq!(config.vllm_asr_base_url, "http://localhost:8001");
         assert_eq!(config.vllm_tts_base_url, "http://localhost:8002");
         assert_eq!(config.vllm_tts_voice, "vivian");
-        assert_eq!(config.aliyun_tts_voice, "Cherry");
+        // 默认值与白名单对齐：Cherry 不在 DashScope 支持列表内，会 400 Invalid voice。
+        assert_eq!(config.aliyun_tts_voice, "vivian");
         assert_eq!(
             config.aliyun_tts_url,
             "wss://dashscope.aliyuncs.com/api-ws/v1/realtime"

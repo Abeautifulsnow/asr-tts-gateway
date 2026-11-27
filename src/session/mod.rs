@@ -75,6 +75,9 @@ fn default_tts_voice_for_mode(config: &crate::config::AppConfig) -> &str {
 /// 两种模式共用同一批官方音色（aliyun 实时 TTS 与 vllm 的 Qwen3-TTS 同源）：
 /// 以前 aliyun 返回空集 = 不校验，前端传错音色（如默认的 cherry）会让 provider
 /// 在每句合成上都返回 400 Invalid voice；现在改为按白名单校验并回退默认值。
+///
+/// 注意：`src/http_routes.rs::tts_voice_info` 也按同样的规则选段（只用于接口展示），
+/// 改这里的模式判定时要两处一起改 —— 之前就是接口侧写死空集，和这里脱节了。
 fn supported_tts_voices_for_mode(config: &crate::config::AppConfig) -> Vec<String> {
     match config.voice_mode.as_str() {
         "aliyun" => config.aliyun_tts_supported_voices.clone(),
@@ -1031,12 +1034,15 @@ server:
   voice_mode: aliyun
 vllm:
   tts_supported_voices: [vivian, ryan]
+aliyun:
+  tts_supported_voices: [serena]
 "#,
         )
         .expect("parse config");
-        assert!(
-            supported_tts_voices_for_mode(&aliyun).is_empty(),
-            "aliyun mode must not apply the vllm whitelist"
+        assert_eq!(
+            supported_tts_voices_for_mode(&aliyun),
+            vec!["serena".to_string()],
+            "aliyun mode must apply the aliyun whitelist, not the vllm one"
         );
 
         let vllm = AppConfig::from_yaml_str(
