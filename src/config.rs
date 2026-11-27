@@ -38,6 +38,8 @@ pub struct AppConfig {
     pub aliyun_asr_model: String,
     pub aliyun_tts_model: String,
     pub aliyun_tts_voice: String,
+    /// 阿里云实时 TTS 接受的音色白名单（匹配时大小写不敏感）；空列表 = 不校验。
+    pub aliyun_tts_supported_voices: Vec<String>,
     pub aliyun_asr_url: String,
     pub aliyun_tts_url: String,
     pub aliyun_tts_response_activity_timeout_ms: u64,
@@ -372,6 +374,10 @@ struct AliyunConfig {
     tts_model: String,
     #[serde(default = "default_aliyun_tts_voice")]
     tts_voice: String,
+    /// 音色白名单：请求里的音色不在列表内会回退到 tts_voice 并告警，
+    /// 避免 provider 因为一个写错的音色在每句合成上返回 400。
+    #[serde(default = "default_aliyun_tts_supported_voices")]
+    tts_supported_voices: Vec<String>,
     #[serde(default = "default_aliyun_url")]
     asr_url: String,
     #[serde(default = "default_aliyun_url")]
@@ -396,6 +402,7 @@ impl Default for AliyunConfig {
             asr_model: default_aliyun_asr_model(),
             tts_model: default_aliyun_tts_model(),
             tts_voice: default_aliyun_tts_voice(),
+            tts_supported_voices: default_aliyun_tts_supported_voices(),
             asr_url: default_aliyun_url(),
             tts_url: default_aliyun_url(),
             tts_response_activity_timeout_ms: default_aliyun_tts_response_activity_timeout_ms(),
@@ -536,7 +543,15 @@ fn default_aliyun_tts_model() -> String {
 }
 
 fn default_aliyun_tts_voice() -> String {
-    "Cherry".to_string()
+    // 原默认值 "Cherry" 不在阿里云实时 TTS 的支持列表里（直接 400 Invalid voice），
+    // 换成列表内的 vivian，与 vllm 段的默认保持一致。
+    "vivian".to_string()
+}
+
+/// 阿里云实时 TTS 的官方音色集合（与 vllm 的 Qwen3-TTS 同一批）。
+/// 请求里的音色不在其中时，resolve_tts_voice 会回退到 tts_voice 并告警。
+fn default_aliyun_tts_supported_voices() -> Vec<String> {
+    default_vllm_tts_supported_voices()
 }
 
 fn default_aliyun_url() -> String {
@@ -673,6 +688,7 @@ impl From<YamlConfig> for AppConfig {
             aliyun_tts_voice: value.aliyun.tts_voice,
             aliyun_asr_url: value.aliyun.asr_url,
             aliyun_tts_url: value.aliyun.tts_url,
+            aliyun_tts_supported_voices: sanitize_voice_list(value.aliyun.tts_supported_voices),
             aliyun_tts_response_activity_timeout_ms: value.aliyun.tts_response_activity_timeout_ms,
             aliyun_asr_silence_duration_ms: value.aliyun.asr_silence_duration_ms,
 

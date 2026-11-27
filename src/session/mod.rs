@@ -72,11 +72,12 @@ fn default_tts_voice_for_mode(config: &crate::config::AppConfig) -> &str {
 
 /// 当前模式下的音色白名单。
 ///
-/// aliyun 的音色集合由 DashScope 侧决定、且随模型变化，本地不维护，保持透传；
-/// vllm 侧用配置里的 CustomVoice 音色列表，拦住前端遗留的阿里云音色。
+/// 两种模式共用同一批官方音色（aliyun 实时 TTS 与 vllm 的 Qwen3-TTS 同源）：
+/// 以前 aliyun 返回空集 = 不校验，前端传错音色（如默认的 cherry）会让 provider
+/// 在每句合成上都返回 400 Invalid voice；现在改为按白名单校验并回退默认值。
 fn supported_tts_voices_for_mode(config: &crate::config::AppConfig) -> Vec<String> {
     match config.voice_mode.as_str() {
-        "aliyun" => Vec::new(),
+        "aliyun" => config.aliyun_tts_supported_voices.clone(),
         _ => config.vllm_tts_supported_voices.clone(),
     }
 }
