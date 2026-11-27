@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-FROM rust:1.94-bookworm AS builder
+FROM rust:1.99-bookworm AS builder
 
 WORKDIR /app
 
