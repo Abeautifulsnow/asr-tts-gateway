@@ -38,7 +38,7 @@ fn has_speakable_content(text: &str) -> bool {
 ///
 /// 模型会把「（笑）」当成表演提示：实测固定 seed 后它仍稳定生成 8.88 秒的怪声，
 /// 而这段文字本来就不该被朗读。
-fn strip_stage_directions(text: &str) -> String {
+pub(crate) fn strip_stage_directions(text: &str) -> String {
     RE_STAGE_DIRECTION.replace_all(text, "").into_owned()
 }
 

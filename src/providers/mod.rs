@@ -1,7 +1,7 @@
 /// Provider trait 定义与工厂
 pub mod aliyun_asr;
 pub mod aliyun_tts;
-mod tts_text;
+pub(crate) mod tts_text;
 pub mod vllm_asr;
 pub mod vllm_tts;
 

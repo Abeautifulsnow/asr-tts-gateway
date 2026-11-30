@@ -6,6 +6,7 @@ use std::sync::{Arc, LazyLock};
 use super::barge_in::{calculate_pcm_energy, BargeInDetector};
 use super::turn_taking::TurnTakingManager;
 use super::types::*;
+use crate::providers::tts_text::strip_stage_directions;
 use crate::providers::{
     AsrProvider, AsrSessionConfig, ProviderError, ProviderResult, TtsProvider, TtsSessionConfig,
 };
@@ -953,6 +954,9 @@ pub fn sanitize_text_for_tts(text: &str) -> String {
 
     // 移除 emoji、中英文括号、省略号，清理连续标点
     s = remove_emojis(&s);
+    // 先把「（笑）」这类动作整段删掉，再清掉剩下的括号；
+    // 顺序不能反：先清括号会把动作词单独留在句子里（变成「笑 你好。」）。
+    s = strip_stage_directions(&s);
     s = s.replace(['（', '）', '(', ')'], " ");
     s = s
         .replace("...", "。")
@@ -1186,6 +1190,12 @@ mod tests {
         assert!(!output.contains("**"));
         assert!(!output.contains("https://"));
         assert!(output.contains("1点5"));
+    }
+
+    #[test]
+    fn sanitize_text_removes_stage_directions() {
+        assert_eq!(sanitize_text_for_tts("（笑）你好。"), "你好。");
+        assert_eq!(sanitize_text_for_tts("他说（叹气）好的。"), "他说好的。");
     }
 
     #[test]
