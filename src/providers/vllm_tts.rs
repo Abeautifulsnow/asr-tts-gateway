@@ -11,6 +11,7 @@ use futures_util::StreamExt;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
 use crate::config::AppConfig;
+use crate::providers::tts_guard::AudioDurationGuard;
 use crate::providers::tts_text::split_tts_fragments;
 use crate::providers::{
     ProviderError, ProviderResult, ProviderState, TtsProvider, TtsSessionConfig,
@@ -43,12 +44,20 @@ struct Inner {
     error_handlers: Vec<Box<dyn Fn(ProviderError) + Send + Sync>>,
 }
 
+/// 短句也要够用的生成长度下限（12Hz codec 下约 2 秒音频）。
+const MIN_TTS_MAX_NEW_TOKENS: u32 = 24;
+
 pub struct VllmTtsProvider {
     base_url: String,
     model: String,
     api_key: String,
     /// 采样种子。固定后同一句同音色的音频完全可复现；负数 = 不发送。
     tts_seed: i64,
+    /// 每字允许生成的 codec token 数；0 = 不发送 max_new_tokens。
+    max_new_tokens_per_char: f64,
+    /// 输出采样率与时长护栏倍数（护栏只打 warn，不打断）。
+    sample_rate: u32,
+    duration_guard_ratio: f64,
     client: reqwest::Client,
     inner: Arc<Mutex<Inner>>,
     limit: Arc<Semaphore>,
@@ -61,6 +70,9 @@ impl VllmTtsProvider {
             model: config.vllm_tts_model.clone(),
             api_key: config.vllm_api_key.clone(),
             tts_seed: config.vllm_tts_seed,
+            max_new_tokens_per_char: config.vllm_tts_max_new_tokens_per_char,
+            sample_rate: config.tts_sample_rate,
+            duration_guard_ratio: config.tts_duration_guard_ratio,
             client: reqwest::Client::builder()
                 // 下限 1s：配置误写 0 时不应退化为立即超时。
                 .timeout(Duration::from_secs(config.vllm_tts_timeout_seconds.max(1)))
@@ -85,12 +97,30 @@ impl VllmTtsProvider {
         }
     }
 
+    /// 按句长估算允许生成的最大 codec token 数。
+    ///
+    /// Qwen3-TTS 是 12Hz codec（12 token/秒音频），实测约 3 token/字；配置里给 6
+    /// 就是 2 倍余量。换模型/换 codec 时只改配置，不动代码。
+    fn max_new_tokens_for(text: &str, per_char: f64) -> Option<u32> {
+        if per_char <= 0.0 {
+            return None;
+        }
+        let chars = text
+            .chars()
+            .filter(|ch| ch.is_alphanumeric())
+            .count()
+            .max(1);
+        let raw = (chars as f64 * per_char).ceil();
+        Some((raw as u32).max(MIN_TTS_MAX_NEW_TOKENS))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_request_body(
         model: &str,
         text: &str,
         voice: &str,
         seed: i64,
+        max_new_tokens: Option<u32>,
         task_type: &str,
         language: &str,
         instructions: &str,
@@ -115,6 +145,11 @@ impl VllmTtsProvider {
         // 负数表示显式关闭（例如需要多样化的朗读风格时）。
         if seed >= 0 {
             body["seed"] = serde_json::json!(seed);
+        }
+        // 兜底封顶：种子只能让「跑飞」变成「可复现地跑飞」，
+        // 这里按句长给出上限，模型失控时在合理处干净截断。
+        if let Some(max_new_tokens) = max_new_tokens {
+            body["max_new_tokens"] = serde_json::json!(max_new_tokens);
         }
         if task_type == "Base" {
             if let Some(ref ra) = ref_audio {
@@ -159,6 +194,7 @@ impl VllmTtsProvider {
         is_last_fragment: bool,
         request_id: u32,
         inner: Arc<Mutex<Inner>>,
+        mut duration_guard: Option<AudioDurationGuard>,
     ) {
         let resp = match client
             .post(&url)
@@ -219,12 +255,23 @@ impl VllmTtsProvider {
         while let Some(chunk_result) = stream.next().await {
             match chunk_result {
                 Ok(chunk) => {
-                    let guard = inner.lock().await;
-                    if guard.current_request_id != request_id {
+                    let state = inner.lock().await;
+                    if state.current_request_id != request_id {
                         return;
                     }
                     if let Some(audio_bytes) = take_aligned_pcm(&mut pending, &chunk) {
-                        for cb in &guard.audio_chunk_handlers {
+                        // 只告警不断流：误报只是一条日志，漏报才是用户听到的长怪声。
+                        if let Some(guard) = duration_guard.as_mut() {
+                            if guard.observe(audio_bytes.len()) {
+                                tracing::warn!(
+                                    "[sentence {sentence_id}] TTS audio {:.1}s exceeds guard {:.1}s for {} chars; model may have rambled",
+                                    guard.seconds(),
+                                    guard.limit_seconds(),
+                                    guard.chars()
+                                );
+                            }
+                        }
+                        for cb in &state.audio_chunk_handlers {
                             cb(audio_bytes.clone(), sentence_id);
                         }
                     }
@@ -358,6 +405,9 @@ impl TtsProvider for VllmTtsProvider {
         let api_key = self.api_key.clone();
         let client = self.client.clone();
         let seed = self.tts_seed;
+        let max_new_tokens_per_char = self.max_new_tokens_per_char;
+        let sample_rate = self.sample_rate;
+        let duration_guard_ratio = self.duration_guard_ratio;
 
         // 逐句串行合成。vLLM-Omni 的流式 PCM 没有句间对齐信息，
         // 并发发送会让 chunk 交错到达，前端无法还原正确顺序；
@@ -374,11 +424,16 @@ impl TtsProvider for VllmTtsProvider {
                         }
                     }
 
+                    let max_new_tokens =
+                        Self::max_new_tokens_for(&sentence.text, max_new_tokens_per_char);
+                    let duration_guard =
+                        AudioDurationGuard::new(&sentence.text, sample_rate, duration_guard_ratio);
                     let body = Self::build_request_body(
                         &model,
                         &sentence.text,
                         &voice,
                         seed,
+                        max_new_tokens,
                         &task_type,
                         &language,
                         &instructions,
@@ -395,6 +450,7 @@ impl TtsProvider for VllmTtsProvider {
                         sentence.is_last_fragment,
                         request_id,
                         inner.clone(),
+                        duration_guard,
                     )
                     .await;
 
@@ -498,6 +554,7 @@ impl TtsProvider for VllmTtsProvider {
 mod tests {
     use super::take_aligned_pcm;
     use super::VllmTtsProvider;
+    use super::MIN_TTS_MAX_NEW_TOKENS;
     use bytes::{Bytes, BytesMut};
 
     #[test]
@@ -545,6 +602,7 @@ mod tests {
             "你好",
             "vivian",
             42,
+            Some(96),
             task_type,
             "Auto",
             instructions,
@@ -586,12 +644,36 @@ mod tests {
     }
 
     #[test]
+    fn request_body_carries_the_generation_cap() {
+        let body = build("CustomVoice", "", &None, &None);
+        assert_eq!(body["max_new_tokens"], serde_json::json!(96));
+    }
+
+    #[test]
+    fn max_new_tokens_scales_with_readable_chars() {
+        let text = "第一点，需要确认服务器状态。";
+        let chars = text.chars().filter(|c| c.is_alphanumeric()).count() as f64;
+        assert_eq!(
+            VllmTtsProvider::max_new_tokens_for(text, 6.0),
+            Some((chars * 6.0).ceil() as u32)
+        );
+        // 极短句也要有下限，否则一句话只能生成几个 token。
+        assert_eq!(
+            VllmTtsProvider::max_new_tokens_for("好", 6.0),
+            Some(MIN_TTS_MAX_NEW_TOKENS)
+        );
+        // 0 = 关闭封顶。
+        assert_eq!(VllmTtsProvider::max_new_tokens_for("你好", 0.0), None);
+    }
+
+    #[test]
     fn negative_seed_is_omitted_to_restore_random_sampling() {
         let body = VllmTtsProvider::build_request_body(
             "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
             "你好",
             "vivian",
             -1,
+            None,
             "CustomVoice",
             "Auto",
             "",

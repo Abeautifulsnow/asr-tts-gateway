@@ -61,6 +61,11 @@ vllm:
   # 3.1s / 4.1s / 5.8s for one 15-character line, plus occasional invented
   # laughter and timbre drift). Negative = omit `seed` and restore randomness.
   tts_seed: 42
+  # Codec tokens allowed per character. Qwen3-TTS is a 12 Hz codec (~3 tokens per
+  # character in practice); 6 leaves 2x headroom, so normal speech is never cut and
+  # a rambling generation is truncated cleanly. 0 = omit `max_new_tokens`.
+  # Retune this if the model or codec changes; no code change needed.
+  tts_max_new_tokens_per_char: 6.0
   max_concurrent: 50
   # Per-request timeout for POST /v1/audio/transcriptions, in seconds.
   # CPU inference and first-request model loading can take far longer than a
@@ -140,3 +145,6 @@ audio:
   # Keep provider-compatible sample rates unless a provider contract changes.
   asr_sample_rate: 16000
   tts_sample_rate: 24000
+  # Duration guard: warn (never cut) when one sentence's audio exceeds
+  # chars / 4.5 s * ratio. 0 = disable. Observation only, safe for production.
+  tts_duration_guard_ratio: 3.0

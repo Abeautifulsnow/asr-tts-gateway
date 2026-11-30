@@ -15,6 +15,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::config::AppConfig;
+use crate::providers::tts_guard::AudioDurationGuard;
 use crate::providers::tts_text::split_tts_fragments;
 use crate::providers::{
     ProviderError, ProviderResult, ProviderState, TtsProvider, TtsSessionConfig,
@@ -38,6 +39,7 @@ struct ConnectSnapshot {
     config_generation: u64,
     voice: String,
     instructions: String,
+    language: String,
     sample_rate: u32,
     update_event_id: String,
 }
@@ -56,7 +58,12 @@ struct Inner {
     flush_retry_count: u32,
     current_voice: String,
     current_instructions: String,
+    /// 会话语言；映射后作为 `language_type` 下发（认不出就省略）。
+    current_language: String,
     sample_rate: u32,
+    /// 时长护栏倍数（0 = 关闭）与当前句子的护栏状态（只 warn，不打断）。
+    duration_guard_ratio: f64,
+    duration_guard: Option<AudioDurationGuard>,
     config_generation: u64,
     active_sentence_id: Option<u32>,
     active_sentence_text: Option<String>,
@@ -117,7 +124,10 @@ impl AliyunTtsProvider {
                 flush_retry_count: 0,
                 current_voice: config.aliyun_tts_voice.clone(),
                 current_instructions: String::new(),
+                current_language: String::new(),
                 sample_rate: 24000,
+                duration_guard_ratio: config.tts_duration_guard_ratio,
+                duration_guard: None,
                 config_generation: 0,
                 active_sentence_id: None,
                 active_sentence_text: None,
@@ -149,6 +159,28 @@ impl AliyunTtsProvider {
 
     /// DashScope realtime 要求客户端事件携带唯一 `event_id`。
     /// 缺失时会出现 COMMON_ERROR，或返回 `response.done` 但没有任何 `audio.delta`。
+    /// 把会话语言映射成 DashScope 的 `language_type`。
+    ///
+    /// 协议只接受固定枚举，传未知值会直接报错；因此这里做白名单映射，
+    /// 认不出来（包括 `Auto`）就省略该字段，交给服务端默认值，
+    /// 不会因为前端换了个语言写法而导致每句 TTS 都 400。
+    fn language_type_for(raw: &str) -> Option<&'static str> {
+        let normalized = raw.trim().to_ascii_lowercase();
+        Some(match normalized.as_str() {
+            "zh" | "zh-cn" | "zh_cn" | "chinese" => "Chinese",
+            "en" | "en-us" | "english" => "English",
+            "ja" | "ja-jp" | "japanese" => "Japanese",
+            "ko" | "ko-kr" | "korean" => "Korean",
+            "de" | "german" => "German",
+            "fr" | "french" => "French",
+            "es" | "spanish" => "Spanish",
+            "it" | "italian" => "Italian",
+            "pt" | "portuguese" => "Portuguese",
+            "ru" | "russian" => "Russian",
+            _ => return None,
+        })
+    }
+
     fn next_event_id(inner: &mut Inner) -> String {
         inner.event_seq = inner.event_seq.wrapping_add(1);
         format!("evt_{}", inner.event_seq)
@@ -177,6 +209,11 @@ impl AliyunTtsProvider {
         guard.current_batch = vec![sentence.sentence_id];
         guard.active_sentence_id = Some(sentence.sentence_id);
         guard.active_sentence_text = Some(sentence.text.clone());
+        guard.duration_guard = AudioDurationGuard::new(
+            &sentence.text,
+            guard.sample_rate,
+            guard.duration_guard_ratio,
+        );
         guard.active_sentence_is_last_fragment = sentence.is_last_fragment;
         guard.active_sentence_done_emitted = false;
         guard.active_sentence_retries = sentence.retries;
@@ -259,6 +296,9 @@ impl AliyunTtsProvider {
         if !inner.current_instructions.is_empty() {
             session["instructions"] = serde_json::json!(inner.current_instructions);
         }
+        if let Some(language_type) = Self::language_type_for(&inner.current_language) {
+            session["language_type"] = serde_json::json!(language_type);
+        }
         let config = serde_json::json!({
             "type": "session.update",
             "event_id": event_id,
@@ -305,6 +345,7 @@ impl AliyunTtsProvider {
                 config_generation: guard.config_generation,
                 voice: guard.current_voice.clone(),
                 instructions: guard.current_instructions.clone(),
+                language: guard.current_language.clone(),
                 sample_rate: guard.sample_rate,
                 update_event_id: Self::next_event_id(&mut guard),
             }
@@ -337,6 +378,9 @@ impl AliyunTtsProvider {
         if !snapshot.instructions.is_empty() {
             session["instructions"] = serde_json::json!(snapshot.instructions);
         }
+        if let Some(language_type) = Self::language_type_for(&snapshot.language) {
+            session["language_type"] = serde_json::json!(language_type);
+        }
         let config = serde_json::json!({
             "type": "session.update",
             "event_id": snapshot.update_event_id,
@@ -356,6 +400,7 @@ impl AliyunTtsProvider {
         if guard.config_generation != snapshot.config_generation
             || guard.current_voice != snapshot.voice
             || guard.current_instructions != snapshot.instructions
+            || guard.current_language != snapshot.language
             || guard.sample_rate != snapshot.sample_rate
         {
             drop(guard);
@@ -491,6 +536,7 @@ impl AliyunTtsProvider {
     fn clear_active_sentence(guard: &mut Inner) {
         guard.active_sentence_id = None;
         guard.active_sentence_text = None;
+        guard.duration_guard = None;
         guard.active_sentence_is_last_fragment = false;
         guard.active_sentence_done_emitted = false;
         guard.active_sentence_retries = 0;
@@ -809,6 +855,17 @@ impl AliyunTtsProvider {
                                 }
                                 Self::refresh_response_watchdog(&mut guard, inner.clone(), conn_id);
                                 let sid = guard.active_sentence_id.unwrap_or(0);
+                                // 只告警不断流：误报只是一条日志。
+                                if let Some(dg) = guard.duration_guard.as_mut() {
+                                    if dg.observe(audio_bytes.len()) {
+                                        tracing::warn!(
+                                            "[sentence {sid}] Aliyun TTS audio {:.1}s exceeds guard {:.1}s for {} chars",
+                                            dg.seconds(),
+                                            dg.limit_seconds(),
+                                            dg.chars()
+                                        );
+                                    }
+                                }
                                 for cb in &guard.audio_chunk_handlers {
                                     cb(audio_bytes.clone(), sid);
                                 }
@@ -972,6 +1029,7 @@ impl TtsProvider for AliyunTtsProvider {
     async fn configure(&self, config: &TtsSessionConfig) -> ProviderResult<()> {
         let voice = config.voice.clone();
         let instructions = config.instructions.clone().unwrap_or_default();
+        let language = config.language.clone();
         let sample_rate = if config.sample_rate > 0 {
             config.sample_rate
         } else {
@@ -980,9 +1038,11 @@ impl TtsProvider for AliyunTtsProvider {
         let mut guard = self.inner.lock().await;
         let changed = guard.current_voice != voice
             || guard.current_instructions != instructions
+            || guard.current_language != language
             || guard.sample_rate != sample_rate;
         guard.current_voice = voice;
         guard.current_instructions = instructions;
+        guard.current_language = language;
         guard.sample_rate = sample_rate;
         if changed {
             guard.config_generation = guard.config_generation.wrapping_add(1);
@@ -1260,7 +1320,10 @@ mod tests {
             flush_retry_count: 0,
             current_voice: "Cherry".to_string(),
             current_instructions: String::new(),
+            current_language: String::new(),
             sample_rate: 24000,
+            duration_guard_ratio: 0.0,
+            duration_guard: None,
             config_generation: 0,
             active_sentence_id: Some(42),
             active_sentence_text: Some("hello".to_string()),
@@ -1290,6 +1353,23 @@ mod tests {
             session_done_handlers: Vec::new(),
             error_handlers: Vec::new(),
         }
+    }
+
+    #[test]
+    fn language_type_maps_known_values_only() {
+        assert_eq!(AliyunTtsProvider::language_type_for("zh"), Some("Chinese"));
+        assert_eq!(
+            AliyunTtsProvider::language_type_for("Chinese"),
+            Some("Chinese")
+        );
+        assert_eq!(
+            AliyunTtsProvider::language_type_for("en-US"),
+            Some("English")
+        );
+        // Auto / 未知写法一律省略，不让服务端因为枚举不合法报错。
+        assert_eq!(AliyunTtsProvider::language_type_for("Auto"), None);
+        assert_eq!(AliyunTtsProvider::language_type_for("klingon"), None);
+        assert_eq!(AliyunTtsProvider::language_type_for(""), None);
     }
 
     #[test]

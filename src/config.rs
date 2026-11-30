@@ -31,6 +31,8 @@ pub struct AppConfig {
     pub vllm_tts_supported_voices: Vec<String>,
     /// vLLM TTS 的随机种子（负数 = 不发送，恢复随机采样）。
     pub vllm_tts_seed: i64,
+    /// vLLM TTS 每字允许生成的 codec token 数（0 = 不发送 max_new_tokens）。
+    pub vllm_tts_max_new_tokens_per_char: f64,
     pub vllm_max_concurrent: usize,
     pub vllm_asr_timeout_seconds: u64,
     pub vllm_tts_timeout_seconds: u64,
@@ -63,6 +65,8 @@ pub struct AppConfig {
     // Audio
     pub asr_sample_rate: u32,
     pub tts_sample_rate: u32,
+    /// TTS 音频时长护栏倍数（0 = 关闭）。只告警，不打断合成。
+    pub tts_duration_guard_ratio: f64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -237,7 +241,19 @@ impl AppConfig {
             "aliyun",
             &self.aliyun_tts_voice,
             &self.aliyun_tts_supported_voices,
-        )
+        )?;
+
+        if self.vllm_tts_max_new_tokens_per_char < 0.0 {
+            return Err(ConfigError::Invalid {
+                message: "vllm.tts_max_new_tokens_per_char 不能为负（0 表示关闭封顶）".to_string(),
+            });
+        }
+        if self.tts_duration_guard_ratio < 0.0 {
+            return Err(ConfigError::Invalid {
+                message: "audio.tts_duration_guard_ratio 不能为负（0 表示关闭告警）".to_string(),
+            });
+        }
+        Ok(())
     }
 
     /// 单段校验。报错文案直接列出允许值，省得运维再翻代码或文档。
@@ -401,6 +417,8 @@ struct VllmConfig {
     tts_supported_voices: Vec<String>,
     #[serde(default = "default_vllm_tts_seed")]
     tts_seed: i64,
+    #[serde(default = "default_vllm_tts_max_new_tokens_per_char")]
+    tts_max_new_tokens_per_char: f64,
     #[serde(default = "default_vllm_max_concurrent")]
     max_concurrent: usize,
     #[serde(default = "default_vllm_asr_timeout_seconds")]
@@ -429,6 +447,7 @@ impl Default for VllmConfig {
             tts_voice: default_vllm_tts_voice(),
             tts_supported_voices: default_vllm_tts_supported_voices(),
             tts_seed: default_vllm_tts_seed(),
+            tts_max_new_tokens_per_char: default_vllm_tts_max_new_tokens_per_char(),
             max_concurrent: default_vllm_max_concurrent(),
             asr_timeout_seconds: default_vllm_asr_timeout_seconds(),
             tts_timeout_seconds: default_vllm_tts_timeout_seconds(),
@@ -515,6 +534,8 @@ struct AudioConfig {
     asr_sample_rate: u32,
     #[serde(default = "default_tts_sample_rate")]
     tts_sample_rate: u32,
+    #[serde(default = "default_tts_duration_guard_ratio")]
+    tts_duration_guard_ratio: f64,
 }
 
 impl Default for AudioConfig {
@@ -522,6 +543,7 @@ impl Default for AudioConfig {
         Self {
             asr_sample_rate: default_asr_sample_rate(),
             tts_sample_rate: default_tts_sample_rate(),
+            tts_duration_guard_ratio: default_tts_duration_guard_ratio(),
         }
     }
 }
@@ -596,6 +618,21 @@ fn default_vllm_tts_supported_voices() -> Vec<String> {
 /// 音色漂移；固定种子后同样的输入完全可复现。负数 = 不发送 seed，恢复随机采样。
 fn default_vllm_tts_seed() -> i64 {
     42
+}
+
+/// vLLM TTS 每字允许生成的 codec token 数。
+///
+/// Qwen3-TTS 是 12Hz codec（12 token/秒音频），实测约 3 token/字；取 6 就是 2 倍
+/// 余量，正常语速不会碰到，模型「跑飞」时会被干净截断。0 = 不发送 `max_new_tokens`。
+/// 换模型或换 codec 时按实测比例调这里，不需要改代码。
+fn default_vllm_tts_max_new_tokens_per_char() -> f64 {
+    6.0
+}
+
+/// TTS 音频时长护栏：实际音频超过「字数/4.5 秒 × ratio」时打 warn，只观测不打断。
+/// 0 = 关闭。用来发现「某句异常长」，不影响正常播放。
+fn default_tts_duration_guard_ratio() -> f64 {
+    3.0
 }
 
 /// 音色列表清洗：去掉首尾空白与空项，保留配置里的大小写作为规范写法。
@@ -764,6 +801,7 @@ impl From<YamlConfig> for AppConfig {
             vllm_tts_voice: value.vllm.tts_voice,
             vllm_tts_supported_voices: sanitize_voice_list(value.vllm.tts_supported_voices),
             vllm_tts_seed: value.vllm.tts_seed,
+            vllm_tts_max_new_tokens_per_char: value.vllm.tts_max_new_tokens_per_char,
             vllm_max_concurrent: value.vllm.max_concurrent,
             vllm_asr_timeout_seconds: value.vllm.asr_timeout_seconds,
             vllm_tts_timeout_seconds: value.vllm.tts_timeout_seconds,
@@ -789,6 +827,7 @@ impl From<YamlConfig> for AppConfig {
 
             asr_sample_rate: value.audio.asr_sample_rate,
             tts_sample_rate: value.audio.tts_sample_rate,
+            tts_duration_guard_ratio: value.audio.tts_duration_guard_ratio,
         }
     }
 }
@@ -963,6 +1002,8 @@ audio:
             .contains(&"vivian".to_string()));
         // 默认固定采样种子，避免同一句每次合成都不一样（详见 default_vllm_tts_seed）。
         assert_eq!(config.vllm_tts_seed, 42);
+        assert_eq!(config.vllm_tts_max_new_tokens_per_char, 6.0);
+        assert_eq!(config.tts_duration_guard_ratio, 3.0);
         assert_eq!(config.asr_sample_rate, 16000);
         assert_eq!(config.aliyun_asr_silence_duration_ms, 1200);
         assert_eq!(config.asr_stable_duration_ms, 1200);
