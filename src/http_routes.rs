@@ -202,7 +202,7 @@ aliyun:
         );
 
         let (voice, supported) = tts_voice_info(&config);
-        assert_eq!(voice, "vivian");
+        assert_eq!(voice, "dylan");
         assert_eq!(
             supported.to_vec(),
             vec!["vivian".to_string(), "ryan".to_string()]

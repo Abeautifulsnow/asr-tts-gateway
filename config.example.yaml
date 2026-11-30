@@ -38,7 +38,8 @@ vllm:
   api_key: EMPTY
   asr_model: Qwen/Qwen3-ASR-1.7B
   tts_model: Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice
-  tts_voice: vivian
+  # dylan 在古文句上最不容易「加戏」（同句 vivian 11.6s / sohee 6.2s / dylan 4.2s）
+  tts_voice: dylan
   # Voices accepted by the current TTS checkpoint (case-insensitive).
   # The session layer validates the frontend-provided voice against this list
   # and falls back to `tts_voice` instead of forwarding an unknown name

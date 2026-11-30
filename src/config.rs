@@ -601,8 +601,10 @@ fn default_vllm_tts_model() -> String {
     "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice".to_string()
 }
 
+/// 默认音色。选 dylan 是因为实测古文句上它最不容易「加戏」：
+/// 同一句 vivian 11.6s、sohee 6.2s，dylan 4.2s。
 fn default_vllm_tts_voice() -> String {
-    "vivian".to_string()
+    "dylan".to_string()
 }
 
 /// Qwen3-TTS CustomVoice 内置音色。阿里云音色（Cherry / Maia 等）不在其中，
@@ -1010,7 +1012,7 @@ audio:
         assert_eq!(config.log_retention.max_files, 7);
         assert_eq!(config.vllm_asr_base_url, "http://localhost:8001");
         assert_eq!(config.vllm_tts_base_url, "http://localhost:8002");
-        assert_eq!(config.vllm_tts_voice, "vivian");
+        assert_eq!(config.vllm_tts_voice, "dylan");
         assert_eq!(config.vllm_tts_supported_voices.len(), 9);
         assert!(config
             .vllm_tts_supported_voices
@@ -1431,7 +1433,7 @@ vllm:
         assert_eq!(config.vllm_max_concurrent, 2);
         assert_eq!(config.vllm_asr_base_url, "http://localhost:8001");
         assert_eq!(config.vllm_tts_base_url, "http://localhost:8002");
-        assert_eq!(config.vllm_tts_voice, "vivian");
+        assert_eq!(config.vllm_tts_voice, "dylan");
         // 默认值与白名单对齐：Cherry 不在 DashScope 支持列表内，会 400 Invalid voice。
         assert_eq!(config.aliyun_tts_voice, "vivian");
         assert_eq!(
