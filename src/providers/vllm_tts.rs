@@ -47,6 +47,8 @@ pub struct VllmTtsProvider {
     base_url: String,
     model: String,
     api_key: String,
+    /// 采样种子。固定后同一句同音色的音频完全可复现；负数 = 不发送。
+    tts_seed: i64,
     client: reqwest::Client,
     inner: Arc<Mutex<Inner>>,
     limit: Arc<Semaphore>,
@@ -58,6 +60,7 @@ impl VllmTtsProvider {
             base_url: config.vllm_tts_base_url.clone(),
             model: config.vllm_tts_model.clone(),
             api_key: config.vllm_api_key.clone(),
+            tts_seed: config.vllm_tts_seed,
             client: reqwest::Client::builder()
                 // 下限 1s：配置误写 0 时不应退化为立即超时。
                 .timeout(Duration::from_secs(config.vllm_tts_timeout_seconds.max(1)))
@@ -87,6 +90,7 @@ impl VllmTtsProvider {
         model: &str,
         text: &str,
         voice: &str,
+        seed: i64,
         task_type: &str,
         language: &str,
         instructions: &str,
@@ -106,6 +110,12 @@ impl VllmTtsProvider {
             "stream": true,
             "stream_format": "audio",
         });
+        // 固定种子：不传时 vLLM 每次采样都不同，同一句会得到时长、语气甚至音色
+        // 都不同的音频，偶尔还会凭空多出笑声；固定后同一输入可完全复现。
+        // 负数表示显式关闭（例如需要多样化的朗读风格时）。
+        if seed >= 0 {
+            body["seed"] = serde_json::json!(seed);
+        }
         if task_type == "Base" {
             if let Some(ref ra) = ref_audio {
                 body["ref_audio"] = serde_json::json!(ra);
@@ -347,6 +357,7 @@ impl TtsProvider for VllmTtsProvider {
         let model = self.model.clone();
         let api_key = self.api_key.clone();
         let client = self.client.clone();
+        let seed = self.tts_seed;
 
         // 逐句串行合成。vLLM-Omni 的流式 PCM 没有句间对齐信息，
         // 并发发送会让 chunk 交错到达，前端无法还原正确顺序；
@@ -367,6 +378,7 @@ impl TtsProvider for VllmTtsProvider {
                         &model,
                         &sentence.text,
                         &voice,
+                        seed,
                         &task_type,
                         &language,
                         &instructions,
@@ -532,6 +544,7 @@ mod tests {
             "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
             "你好",
             "vivian",
+            42,
             task_type,
             "Auto",
             instructions,
@@ -564,6 +577,28 @@ mod tests {
         assert_eq!(body["stream"], serde_json::json!(true));
         assert_eq!(body["stream_format"], serde_json::json!("audio"));
         assert!(body.get("instructions").is_none());
+    }
+
+    #[test]
+    fn request_body_pins_the_sampling_seed() {
+        let body = build("CustomVoice", "", &None, &None);
+        assert_eq!(body["seed"], serde_json::json!(42));
+    }
+
+    #[test]
+    fn negative_seed_is_omitted_to_restore_random_sampling() {
+        let body = VllmTtsProvider::build_request_body(
+            "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+            "你好",
+            "vivian",
+            -1,
+            "CustomVoice",
+            "Auto",
+            "",
+            &None,
+            &None,
+        );
+        assert!(body.get("seed").is_none());
     }
 
     #[test]

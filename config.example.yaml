@@ -56,6 +56,11 @@ vllm:
     - sohee
     - uncle_fu
     - vivian
+  # Sampling seed for TTS. Pinned by default: without it vLLM resamples every
+  # request, so the same sentence yields different audio each time (observed
+  # 3.1s / 4.1s / 5.8s for one 15-character line, plus occasional invented
+  # laughter and timbre drift). Negative = omit `seed` and restore randomness.
+  tts_seed: 42
   max_concurrent: 50
   # Per-request timeout for POST /v1/audio/transcriptions, in seconds.
   # CPU inference and first-request model loading can take far longer than a

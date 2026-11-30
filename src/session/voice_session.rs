@@ -184,11 +184,29 @@ impl VoiceSession {
         tts_provider: Arc<dyn TtsProvider>,
         config: VoiceSessionConfig,
     ) -> Self {
+        let requested_voice = options
+            .voice
+            .as_deref()
+            .map(str::trim)
+            .filter(|voice| !voice.is_empty());
         let voice = resolve_tts_voice(
-            options.voice.as_deref(),
+            requested_voice,
             &config.default_tts_voice,
             &config.supported_tts_voices,
         );
+        // 音色只在建会话时解析一次，且命中白名单时不会产生其它日志。这里固定打一行，
+        // 才能把「切了音色但没生效」和「被回退成默认值」区分开（后者另有 warn）。
+        match requested_voice {
+            Some(requested) if requested.eq_ignore_ascii_case(&voice) => tracing::info!(
+                "[{session_id}] TTS voice: requested=\"{requested}\" -> resolved=\"{voice}\""
+            ),
+            Some(requested) => tracing::info!(
+                "[{session_id}] TTS voice: requested=\"{requested}\" -> resolved=\"{voice}\" (fallback: not in whitelist)"
+            ),
+            None => tracing::info!(
+                "[{session_id}] TTS voice: requested=<none> -> resolved=\"{voice}\" (config default)"
+            ),
+        }
         let instructions = options.instructions.clone();
 
         // 配置 ASR provider

@@ -29,6 +29,8 @@ pub struct AppConfig {
     /// 当前 TTS 模型接受的音色白名单（匹配时大小写不敏感）。
     /// 空列表 = 不校验，前端传入的音色原样透传。
     pub vllm_tts_supported_voices: Vec<String>,
+    /// vLLM TTS 的随机种子（负数 = 不发送，恢复随机采样）。
+    pub vllm_tts_seed: i64,
     pub vllm_max_concurrent: usize,
     pub vllm_asr_timeout_seconds: u64,
     pub vllm_tts_timeout_seconds: u64,
@@ -397,6 +399,8 @@ struct VllmConfig {
     tts_voice: String,
     #[serde(default = "default_vllm_tts_supported_voices")]
     tts_supported_voices: Vec<String>,
+    #[serde(default = "default_vllm_tts_seed")]
+    tts_seed: i64,
     #[serde(default = "default_vllm_max_concurrent")]
     max_concurrent: usize,
     #[serde(default = "default_vllm_asr_timeout_seconds")]
@@ -424,6 +428,7 @@ impl Default for VllmConfig {
             tts_model: default_vllm_tts_model(),
             tts_voice: default_vllm_tts_voice(),
             tts_supported_voices: default_vllm_tts_supported_voices(),
+            tts_seed: default_vllm_tts_seed(),
             max_concurrent: default_vllm_max_concurrent(),
             asr_timeout_seconds: default_vllm_asr_timeout_seconds(),
             tts_timeout_seconds: default_vllm_tts_timeout_seconds(),
@@ -582,6 +587,15 @@ fn default_vllm_tts_supported_voices() -> Vec<String> {
     .iter()
     .map(|voice| voice.to_string())
     .collect()
+}
+
+/// vLLM TTS 的采样种子。
+///
+/// 同一个音色、同一句文本，不固定种子时每次合成结果都不同（实测同一句返回
+/// 3.1s / 4.1s / 5.8s 三种长度，MD5 全不同），偶尔会凭空多出笑声、语气词或
+/// 音色漂移；固定种子后同样的输入完全可复现。负数 = 不发送 seed，恢复随机采样。
+fn default_vllm_tts_seed() -> i64 {
+    42
 }
 
 /// 音色列表清洗：去掉首尾空白与空项，保留配置里的大小写作为规范写法。
@@ -749,6 +763,7 @@ impl From<YamlConfig> for AppConfig {
             vllm_tts_model: value.vllm.tts_model,
             vllm_tts_voice: value.vllm.tts_voice,
             vllm_tts_supported_voices: sanitize_voice_list(value.vllm.tts_supported_voices),
+            vllm_tts_seed: value.vllm.tts_seed,
             vllm_max_concurrent: value.vllm.max_concurrent,
             vllm_asr_timeout_seconds: value.vllm.asr_timeout_seconds,
             vllm_tts_timeout_seconds: value.vllm.tts_timeout_seconds,
@@ -946,6 +961,8 @@ audio:
         assert!(config
             .vllm_tts_supported_voices
             .contains(&"vivian".to_string()));
+        // 默认固定采样种子，避免同一句每次合成都不一样（详见 default_vllm_tts_seed）。
+        assert_eq!(config.vllm_tts_seed, 42);
         assert_eq!(config.asr_sample_rate, 16000);
         assert_eq!(config.aliyun_asr_silence_duration_ms, 1200);
         assert_eq!(config.asr_stable_duration_ms, 1200);
