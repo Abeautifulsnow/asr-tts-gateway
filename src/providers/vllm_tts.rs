@@ -47,6 +47,14 @@ struct Inner {
 /// 短句也要够用的生成长度下限（12Hz codec 下约 2 秒音频）。
 const MIN_TTS_MAX_NEW_TOKENS: u32 = 24;
 
+/// 会话没带 instructions 时退回默认朗读约束；两边都空就不发送 instructions。
+fn effective_instructions(session: Option<&str>, default: &str) -> String {
+    match session.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(session) => session.to_string(),
+        None => default.trim().to_string(),
+    }
+}
+
 pub struct VllmTtsProvider {
     base_url: String,
     model: String,
@@ -55,6 +63,8 @@ pub struct VllmTtsProvider {
     tts_seed: i64,
     /// 每字允许生成的 codec token 数；0 = 不发送 max_new_tokens。
     max_new_tokens_per_char: f64,
+    /// 会话没带 instructions 时使用的默认朗读约束（空串 = 不发送）。
+    default_instructions: String,
     /// 输出采样率与时长护栏倍数（护栏只打 warn，不打断）。
     sample_rate: u32,
     duration_guard_ratio: f64,
@@ -71,6 +81,7 @@ impl VllmTtsProvider {
             api_key: config.vllm_api_key.clone(),
             tts_seed: config.vllm_tts_seed,
             max_new_tokens_per_char: config.vllm_tts_max_new_tokens_per_char,
+            default_instructions: config.vllm_tts_default_instructions.clone(),
             sample_rate: config.tts_sample_rate,
             duration_guard_ratio: config.tts_duration_guard_ratio,
             client: reqwest::Client::builder()
@@ -338,7 +349,8 @@ impl TtsProvider for VllmTtsProvider {
     async fn configure(&self, config: &TtsSessionConfig) -> ProviderResult<()> {
         let mut guard = self.inner.lock().await;
         guard.current_voice = config.voice.clone();
-        guard.current_instructions = config.instructions.clone().unwrap_or_default();
+        guard.current_instructions =
+            effective_instructions(config.instructions.as_deref(), &self.default_instructions);
         guard.task_type = config
             .task_type
             .clone()
@@ -552,6 +564,7 @@ impl TtsProvider for VllmTtsProvider {
 
 #[cfg(test)]
 mod tests {
+    use super::effective_instructions;
     use super::take_aligned_pcm;
     use super::VllmTtsProvider;
     use super::MIN_TTS_MAX_NEW_TOKENS;
@@ -641,6 +654,18 @@ mod tests {
     fn request_body_pins_the_sampling_seed() {
         let body = build("CustomVoice", "", &None, &None);
         assert_eq!(body["seed"], serde_json::json!(42));
+    }
+
+    #[test]
+    fn default_instructions_fill_in_only_when_session_has_none() {
+        assert_eq!(
+            effective_instructions(Some("温柔一点"), "默认约束"),
+            "温柔一点"
+        );
+        assert_eq!(effective_instructions(Some("   "), "默认约束"), "默认约束");
+        assert_eq!(effective_instructions(None, "默认约束"), "默认约束");
+        // 默认值配成空串时，不发送 instructions。
+        assert_eq!(effective_instructions(None, "  "), "");
     }
 
     #[test]

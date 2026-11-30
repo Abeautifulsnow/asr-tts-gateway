@@ -33,6 +33,8 @@ pub struct AppConfig {
     pub vllm_tts_seed: i64,
     /// vLLM TTS 每字允许生成的 codec token 数（0 = 不发送 max_new_tokens）。
     pub vllm_tts_max_new_tokens_per_char: f64,
+    /// 前端没传 instructions 时使用的默认朗读约束（空串 = 不发送）。
+    pub vllm_tts_default_instructions: String,
     pub vllm_max_concurrent: usize,
     pub vllm_asr_timeout_seconds: u64,
     pub vllm_tts_timeout_seconds: u64,
@@ -419,6 +421,8 @@ struct VllmConfig {
     tts_seed: i64,
     #[serde(default = "default_vllm_tts_max_new_tokens_per_char")]
     tts_max_new_tokens_per_char: f64,
+    #[serde(default = "default_vllm_tts_default_instructions")]
+    tts_default_instructions: String,
     #[serde(default = "default_vllm_max_concurrent")]
     max_concurrent: usize,
     #[serde(default = "default_vllm_asr_timeout_seconds")]
@@ -448,6 +452,7 @@ impl Default for VllmConfig {
             tts_supported_voices: default_vllm_tts_supported_voices(),
             tts_seed: default_vllm_tts_seed(),
             tts_max_new_tokens_per_char: default_vllm_tts_max_new_tokens_per_char(),
+            tts_default_instructions: default_vllm_tts_default_instructions(),
             max_concurrent: default_vllm_max_concurrent(),
             asr_timeout_seconds: default_vllm_asr_timeout_seconds(),
             tts_timeout_seconds: default_vllm_tts_timeout_seconds(),
@@ -629,6 +634,15 @@ fn default_vllm_tts_max_new_tokens_per_char() -> f64 {
     6.0
 }
 
+/// 前端没传 instructions 时的默认朗读约束。
+///
+/// 实测古文句「塞雨巧催燕泪落，蒙蒙吹湿汉衣冠。」在固定 seed 下会多出 8 秒笑声
+/// （11.6s vs 正常 3.6s）；加上这条约束后降到 5.2s 且可复现，普通句子时长基本不变。
+/// 设为空串则不发送 instructions。
+fn default_vllm_tts_default_instructions() -> String {
+    "请正常朗读，不要添加笑声、语气词或任何额外声音。".to_string()
+}
+
 /// TTS 音频时长护栏：实际音频超过「字数/4.5 秒 × ratio」时打 warn，只观测不打断。
 /// 0 = 关闭。用来发现「某句异常长」，不影响正常播放。
 fn default_tts_duration_guard_ratio() -> f64 {
@@ -802,6 +816,7 @@ impl From<YamlConfig> for AppConfig {
             vllm_tts_supported_voices: sanitize_voice_list(value.vllm.tts_supported_voices),
             vllm_tts_seed: value.vllm.tts_seed,
             vllm_tts_max_new_tokens_per_char: value.vllm.tts_max_new_tokens_per_char,
+            vllm_tts_default_instructions: value.vllm.tts_default_instructions,
             vllm_max_concurrent: value.vllm.max_concurrent,
             vllm_asr_timeout_seconds: value.vllm.asr_timeout_seconds,
             vllm_tts_timeout_seconds: value.vllm.tts_timeout_seconds,
@@ -1003,6 +1018,7 @@ audio:
         // 默认固定采样种子，避免同一句每次合成都不一样（详见 default_vllm_tts_seed）。
         assert_eq!(config.vllm_tts_seed, 42);
         assert_eq!(config.vllm_tts_max_new_tokens_per_char, 6.0);
+        assert!(!config.vllm_tts_default_instructions.is_empty());
         assert_eq!(config.tts_duration_guard_ratio, 3.0);
         assert_eq!(config.asr_sample_rate, 16000);
         assert_eq!(config.aliyun_asr_silence_duration_ms, 1200);

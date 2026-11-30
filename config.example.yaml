@@ -66,6 +66,11 @@ vllm:
   # a rambling generation is truncated cleanly. 0 = omit `max_new_tokens`.
   # Retune this if the model or codec changes; no code change needed.
   tts_max_new_tokens_per_char: 6.0
+  # Delivery constraint used only when the session sends no `instructions`.
+  # Suppresses model-side giggling on classical Chinese (measured 11.6s -> 5.2s
+  # for one 16-character line, while a normal sentence stays ~3.8s).
+  # Empty string = send no instructions.
+  tts_default_instructions: 请正常朗读，不要添加笑声、语气词或任何额外声音。
   max_concurrent: 50
   # Per-request timeout for POST /v1/audio/transcriptions, in seconds.
   # CPU inference and first-request model loading can take far longer than a
