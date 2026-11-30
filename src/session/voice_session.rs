@@ -38,6 +38,25 @@ static RE_DECIMAL: LazyLock<regex::Regex> =
 static RE_SPACE: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"\s+").expect("valid whitespace regex"));
 
+/// 音色解析结果分类。
+///
+/// 日志与后续逻辑都只看这个枚举，不再各自重新判断一次「是否回退」，
+/// 避免匹配规则改动后两处结论不一致。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VoiceOutcome {
+    /// 前端未传（或用默认值）。
+    Default,
+    /// 命中白名单；白名单为空时原样透传也算命中。
+    Matched,
+    /// 不在白名单内，已回退默认音色。
+    Fallback,
+}
+
+struct ResolvedVoice {
+    voice: String,
+    outcome: VoiceOutcome,
+}
+
 /// 解析本次会话的 TTS 音色。
 ///
 /// - 前端未传或只传空白 → 用当前 provider 的默认音色（启动时已校验它落在白名单内，
@@ -49,30 +68,102 @@ fn resolve_tts_voice(
     requested_voice: Option<&str>,
     default_tts_voice: &str,
     supported_voices: &[String],
-) -> String {
+) -> ResolvedVoice {
     let Some(requested) = requested_voice
         .map(str::trim)
         .filter(|voice| !voice.is_empty())
     else {
-        return default_tts_voice.to_string();
+        return ResolvedVoice {
+            voice: default_tts_voice.to_string(),
+            outcome: VoiceOutcome::Default,
+        };
     };
 
     if supported_voices.is_empty() {
-        return requested.to_string();
+        return ResolvedVoice {
+            voice: requested.to_string(),
+            outcome: VoiceOutcome::Matched,
+        };
     }
 
     if let Some(canonical) = supported_voices
         .iter()
         .find(|voice| voice.eq_ignore_ascii_case(requested))
     {
-        return canonical.clone();
+        return ResolvedVoice {
+            voice: canonical.clone(),
+            outcome: VoiceOutcome::Matched,
+        };
     }
 
     tracing::warn!(
         "ignoring unsupported TTS voice `{requested}`, falling back to `{default_tts_voice}`; supported: {}",
         supported_voices.join(", ")
     );
-    default_tts_voice.to_string()
+    ResolvedVoice {
+        voice: default_tts_voice.to_string(),
+        outcome: VoiceOutcome::Fallback,
+    }
+}
+
+/// 把音色解析结果打成一行 info。
+///
+/// 命中白名单时没有其它日志，没有这行就无法区分「切了音色但没生效」和
+/// 「被回退成默认值」；抽成独立函数是为了不让 `VoiceSession::new` 继续变长。
+fn log_resolved_voice(session_id: &str, requested: Option<&str>, resolved: &ResolvedVoice) {
+    let note = match resolved.outcome {
+        VoiceOutcome::Default => " (config default)",
+        VoiceOutcome::Matched => "",
+        VoiceOutcome::Fallback => " (fallback: not in whitelist)",
+    };
+    match requested {
+        Some(requested) => tracing::info!(
+            "[{session_id}] TTS voice: requested=\"{requested}\" -> resolved=\"{}\"{note}",
+            resolved.voice
+        ),
+        None => tracing::info!(
+            "[{session_id}] TTS voice: requested=<none> -> resolved=\"{}\"{note}",
+            resolved.voice
+        ),
+    }
+}
+
+/// 配置 ASR provider；失败只告警，不阻断会话建立。
+async fn configure_asr_provider(
+    session_id: &str,
+    provider: &Arc<dyn AsrProvider>,
+    options: &StartSessionOptions,
+    sample_rate: u32,
+) {
+    provider
+        .configure(&AsrSessionConfig {
+            language: options.language.clone(),
+            sample_rate,
+        })
+        .await
+        .unwrap_or_else(|e| tracing::warn!("[{session_id}] ASR configure failed: {e}"));
+}
+
+/// 配置 TTS provider（传递完整会话参数）；失败只告警，不阻断会话建立。
+async fn configure_tts_provider(
+    session_id: &str,
+    provider: &Arc<dyn TtsProvider>,
+    options: &StartSessionOptions,
+    voice: &str,
+    sample_rate: u32,
+) {
+    provider
+        .configure(&TtsSessionConfig {
+            voice: voice.to_string(),
+            instructions: options.instructions.clone(),
+            task_type: options.task_type.clone(),
+            language: options.language.clone(),
+            ref_audio: options.ref_audio.clone(),
+            ref_text: options.ref_text.clone(),
+            sample_rate,
+        })
+        .await
+        .unwrap_or_else(|e| tracing::warn!("[{session_id}] TTS configure failed: {e}"));
 }
 
 // ── 静音超时原因 ─────────────────────────────────────────
@@ -189,48 +280,24 @@ impl VoiceSession {
             .as_deref()
             .map(str::trim)
             .filter(|voice| !voice.is_empty());
-        let voice = resolve_tts_voice(
+        let resolved = resolve_tts_voice(
             requested_voice,
             &config.default_tts_voice,
             &config.supported_tts_voices,
         );
-        // 音色只在建会话时解析一次，且命中白名单时不会产生其它日志。这里固定打一行，
-        // 才能把「切了音色但没生效」和「被回退成默认值」区分开（后者另有 warn）。
-        match requested_voice {
-            Some(requested) if requested.eq_ignore_ascii_case(&voice) => tracing::info!(
-                "[{session_id}] TTS voice: requested=\"{requested}\" -> resolved=\"{voice}\""
-            ),
-            Some(requested) => tracing::info!(
-                "[{session_id}] TTS voice: requested=\"{requested}\" -> resolved=\"{voice}\" (fallback: not in whitelist)"
-            ),
-            None => tracing::info!(
-                "[{session_id}] TTS voice: requested=<none> -> resolved=\"{voice}\" (config default)"
-            ),
-        }
+        log_resolved_voice(&session_id, requested_voice, &resolved);
+        let voice = resolved.voice.clone();
         let instructions = options.instructions.clone();
 
-        // 配置 ASR provider
-        asr_provider
-            .configure(&AsrSessionConfig {
-                language: options.language.clone(),
-                sample_rate: config.asr_sample_rate,
-            })
-            .await
-            .unwrap_or_else(|e| tracing::warn!("[{session_id}] ASR configure failed: {e}"));
-
-        // 配置 TTS provider（传递完整会话参数）
-        tts_provider
-            .configure(&TtsSessionConfig {
-                voice: voice.clone(),
-                instructions: instructions.clone(),
-                task_type: options.task_type.clone(),
-                language: options.language.clone(),
-                ref_audio: options.ref_audio.clone(),
-                ref_text: options.ref_text.clone(),
-                sample_rate: config.tts_sample_rate,
-            })
-            .await
-            .unwrap_or_else(|e| tracing::warn!("[{session_id}] TTS configure failed: {e}"));
+        configure_asr_provider(&session_id, &asr_provider, &options, config.asr_sample_rate).await;
+        configure_tts_provider(
+            &session_id,
+            &tts_provider,
+            &options,
+            &voice,
+            config.tts_sample_rate,
+        )
+        .await;
 
         let sid = session_id.clone();
         let mut session = Self {
@@ -1075,39 +1142,40 @@ mod tests {
 
     #[test]
     fn resolve_tts_voice_prefers_supported_frontend_override() {
-        assert_eq!(
-            resolve_tts_voice(Some("ryan"), "vivian", &vllm_voices()),
-            "ryan"
-        );
+        let resolved = resolve_tts_voice(Some("ryan"), "vivian", &vllm_voices());
+        assert_eq!(resolved.voice, "ryan");
+        assert_eq!(resolved.outcome, VoiceOutcome::Matched);
     }
 
     #[test]
     fn resolve_tts_voice_normalizes_case_using_config_spelling() {
-        assert_eq!(
-            resolve_tts_voice(Some("Ryan"), "vivian", &vllm_voices()),
-            "ryan"
-        );
+        let resolved = resolve_tts_voice(Some("Ryan"), "vivian", &vllm_voices());
+        assert_eq!(resolved.voice, "ryan");
+        assert_eq!(resolved.outcome, VoiceOutcome::Matched);
     }
 
     #[test]
     fn resolve_tts_voice_falls_back_for_unsupported_frontend_voice() {
         // 前端遗留的 DashScope 音色不能再透传给 vLLM，否则每句 TTS 都 400。
-        assert_eq!(
-            resolve_tts_voice(Some("Cherry"), "vivian", &vllm_voices()),
-            "vivian"
-        );
+        let resolved = resolve_tts_voice(Some("Cherry"), "vivian", &vllm_voices());
+        assert_eq!(resolved.voice, "vivian");
+        assert_eq!(resolved.outcome, VoiceOutcome::Fallback);
     }
 
     #[test]
     fn resolve_tts_voice_passes_through_when_no_allowlist() {
-        assert_eq!(resolve_tts_voice(Some("Cherry"), "vivian", &[]), "Cherry");
+        let resolved = resolve_tts_voice(Some("Cherry"), "vivian", &[]);
+        assert_eq!(resolved.voice, "Cherry");
+        assert_eq!(resolved.outcome, VoiceOutcome::Matched);
     }
 
     #[test]
     fn resolve_tts_voice_uses_default_when_missing_or_blank() {
-        assert_eq!(resolve_tts_voice(None, "Cherry", &[]), "Cherry");
-        assert_eq!(resolve_tts_voice(Some(""), "Cherry", &[]), "Cherry");
-        assert_eq!(resolve_tts_voice(Some("  "), "Cherry", &[]), "Cherry");
+        for requested in [None, Some(""), Some("  ")] {
+            let resolved = resolve_tts_voice(requested, "Cherry", &[]);
+            assert_eq!(resolved.voice, "Cherry");
+            assert_eq!(resolved.outcome, VoiceOutcome::Default);
+        }
     }
 
     #[test]
