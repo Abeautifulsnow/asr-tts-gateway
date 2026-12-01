@@ -16,8 +16,10 @@
 #            vllm.asr_base_url: http://host.docker.internal:8001
 #            vllm.tts_base_url: http://host.docker.internal:8002
 #          （host.docker.internal 只在容器里有解析，宿主机直接 cargo run 时解析不了）
-#       2) vLLM 已部署在固定 IP（例如当前 config.yaml 里的 192.100.4.125）：
-#            直接沿用该 IP 即可，容器内可路由，不需要 host.docker.internal
+#       2) vLLM 已部署在固定 IP（把下面的 10.0.0.10 换成你环境里的实际地址）：
+#            vllm.asr_base_url: http://10.0.0.10:8001
+#            vllm.tts_base_url: http://10.0.0.10:8002
+#          容器内可路由，不需要 host.docker.internal
 #   * allowed_origins 记得包含前端实际来源，否则 Socket.IO 握手会被 CORS 拒绝。
 # ---------------------------------------------------------------------------
 
