@@ -2,6 +2,9 @@
 name = "sime-asr-tts"
 version = "0.1.0"
 edition = "2021"
+license = "Apache-2.0"
+description = "Self-hosted real-time ASR/TTS gateway: HTTP + Socket.IO v4, switchable vLLM / Aliyun DashScope backends"
+repository = "https://github.com/Abeautifulsnow/asr-tts-gateway"
 
 [dependencies]
 # Web framework

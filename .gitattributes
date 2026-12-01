@@ -5,3 +5,5 @@ Dockerfile text eol=lf
 *.dockerfile text eol=lf
 docker-compose*.yml text eol=lf
 *.sh text eol=lf
+# LICENSE 取自 apache.org 的 LF 文本，固定行尾避免 Windows 下被 autocrlf 改写
+LICENSE text eol=lf
