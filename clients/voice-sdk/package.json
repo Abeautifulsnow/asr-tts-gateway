@@ -1,0 +1,35 @@
+﻿{
+  "name": "sime-voice-client",
+  "version": "0.1.0",
+  "private": true,
+  "license": "UNLICENSED",
+  "description": "TypeScript client SDK for the sime-asr-tts gateway (Socket.IO /audio + /voice/*)",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test",
+    "smoke": "node scripts/smoke.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "socket.io-client": "^4.8.4"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2"
+  }
+}
