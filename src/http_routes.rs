@@ -91,6 +91,7 @@ async fn asr(
 
 async fn diagnose(State(state): State<AppState>) -> impl IntoResponse {
     let config = state.factory.config();
+    let (asr_sample_rate, tts_sample_rate) = audio_sample_rates(config);
     Json(serde_json::json!({
         "healthy": true,
         "config": {
@@ -117,9 +118,23 @@ async fn diagnose(State(state): State<AppState>) -> impl IntoResponse {
                 "maxConcurrent": config.max_concurrent_sessions,
                 "idleTimeoutMs": config.session_idle_timeout_ms,
             },
+            // 采样率是客户端唯一无法从别处推断的硬约束：错了就是乱码/变声。
+            // 放在 diagnose 里，让客户端接入时能自检，而不是去翻 config.yaml。
+            "audio": {
+                "asrSampleRate": asr_sample_rate,
+                "ttsSampleRate": tts_sample_rate,
+            },
         },
         "timestamp": chrono::Utc::now().timestamp_millis(),
     }))
+}
+
+/// 客户端音频管线必须使用的采样率。
+///
+/// 抽成纯函数是为了让接口契约被单测直接盯住：这两个值过去只存在于 config.yaml，
+/// 客户端只能猜 16k/24k；运维改过 `audio.*` 后，前端不会有任何提示，只会听到变声。
+fn audio_sample_rates(config: &AppConfig) -> (u32, u32) {
+    (config.asr_sample_rate, config.tts_sample_rate)
 }
 
 /// 当前模式生效的（默认音色，白名单）。
@@ -166,6 +181,24 @@ mod tests {
 
     fn parse(yaml: &str) -> AppConfig {
         AppConfig::from_yaml_str(yaml).expect("parse config")
+    }
+
+    #[test]
+    fn audio_sample_rates_default_to_provider_contracts() {
+        let config = parse("");
+        assert_eq!(audio_sample_rates(&config), (16_000, 24_000));
+    }
+
+    #[test]
+    fn audio_sample_rates_follow_configured_values() {
+        let config = parse(
+            r#"
+            audio:
+              asr_sample_rate: 8000
+              tts_sample_rate: 22050
+            "#,
+        );
+        assert_eq!(audio_sample_rates(&config), (8_000, 22_050));
     }
 
     #[test]
