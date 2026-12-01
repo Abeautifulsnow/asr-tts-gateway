@@ -63,9 +63,21 @@
 `synthesize`, `stop-synthesis`, `tts-text-chunk`, `tts-text-end`, `tts-speak-text`,
 `full-duplex.enable`, `session.metrics`
 
-**服务端 → 客户端：** `session.started`, `session.ended`, `transcription`, `audio_chunk`,
-`audio_start`, `audio_done`, `turn_state`, `barge_in_detected`, `audio_stopped`,
-`llm_stream`, `asr-ready`, `asr-auto-ended`, `asr-closed`, `error`
+**服务端 → 客户端：** `session.started`, `session.ended`, `session-closed`, `transcription`,
+`audio_chunk`, `audio_start`, `audio_done`, `session.done`, `turn_state`, `barge_in_detected`,
+`audio_stopped`, `full-duplex.enabled`, `llm_stream`, `asr-ready`, `asr-auto-ended`,
+`asr-silence-timeout`, `asr-closed`, `session.metrics`, `error`
+
+### 客户端接入
+
+- 接入指南（事件契约、音频格式、两种模式差异、排错与验收）：[`SKILL.md`](SKILL.md)
+- TypeScript SDK 与协议冒烟脚本：[`clients/voice-sdk`](clients/voice-sdk/README.md)
+
+```bash
+cd clients/voice-sdk
+npm install --include=dev && npm run build
+node scripts/smoke.mjs --url http://127.0.0.1:9999
+```
 
 ## 配置
 
